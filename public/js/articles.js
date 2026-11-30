@@ -3,6 +3,12 @@ import { t, html } from './util.js';
 // Every published article, newest first. Each lives at /research/<slug>/.
 export const ARTICLES = [
   {
+    slug: 'replay',
+    date: '2026-11-30',
+    title: ['vLLM as a compiler: record its launches, then rewrite them', '把 vLLM 当编译器，再改它录下来的发射图'],
+    summary: ['An inference engine compiles once and serves on every step. We let vLLM compile, record what it launches, replay it from a small C++ runtime, keep a book of every launch, and rewrite the recording itself: on Ascend, 864 rules per card. How each change works, and how far we can vouch the answers are unchanged.', '推理引擎编译一次，每一步都在使用。我们让 vLLM 去编译，录下它发射的东西，用一个很小的 C++ 运行时回放，给每次发射记账，再直接改这份录制：在昇腾上是每卡 864 条规则。每种改法怎么做，以及我们能在多大程度上保证答案没变。'],
+  },
+  {
     slug: 'engram',
     date: '2026-11-06',
     title: ['Can you bolt a memory table onto a model that was trained without one?', '给训练好的模型后装一张记忆表，行得通吗？'],

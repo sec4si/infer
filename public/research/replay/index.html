@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<script>let lang; try { lang = localStorage.getItem('lang') } catch {} if (lang ? lang === 'zh' : /^zh\b/i.test(navigator.language || '')) document.documentElement.lang = 'zh-CN'</script>
+<meta name="theme-color" content="#060a12"><meta name="description" content="An inference engine does two jobs: deciding how to compute, and serving each request. We let vLLM do the first once, record what it sends to the chip, replay it from a small C++ runtime, measure every launch, and rewrite the recording itself."><link rel="canonical" href="https://infer.sec4.si/research/replay/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/styles.css"><title>vLLM as a compiler: record its launches, then rewrite them — Infer</title>  <script defer src="/visit-metrics.js"></script>
+</head>
+<body><a class="skip" href="#main"><span lang="en">Skip to content</span><span lang="zh-CN">跳到正文</span></a>
+<header class="site-header"><a class="brand" href="https://sec4.si/" aria-label="sec4.si home"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 5v22h7M28 5v22h-7"/><path class="slash" d="m19 6-6 20"/></svg><span>sec4<span class="dot">.</span>si</span></a><span class="project-breadcrumb mono">/ infer</span><nav aria-label="Project navigation"><a href="https://benchmark.sec4.si/">Benchmark</a><a href="https://lens.sec4.si/">Lens</a><a href="https://infer.sec4.si/">Infer</a><a href="/#research" aria-current="page"><span lang="en">Research</span><span lang="zh-CN">研究</span></a><button class="lang-switch mono" type="button" aria-label="Switch language / 切换语言"><span class="en-mark">EN</span> / <span class="zh-mark">中</span></button><a class="repo-link" href="https://github.com/sec4si/infer">GitHub <svg class="arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></a></nav></header>
+
+<main id="main" class="article">
+<header class="article-head">
+  <a class="back mono" href="/#research">← <span lang="en">Research</span><span lang="zh-CN">研究</span></a>
+  <div class="eyebrow mono"><span class="cross" aria-hidden="true"></span> RESEARCH / 2026-11-30</div>
+  <h1><span lang="en">vLLM as a compiler: record its launches, then rewrite them</span><span lang="zh-CN">把 vLLM 当编译器，再改它录下来的发射图</span></h1>
+  <p class="dek"><span lang="en">An inference engine does two jobs: it decides how to compute, and it serves each request as it comes. We let vLLM do the first job once and record exactly what it hands to the chip. A small C++ runtime then replays that recording and does the second job. With every launch accounted for, we can change three things: the kernels, the scheduling, and the recorded launch graph itself. On Ascend, 864 rules per card delete or replace 1,724 recorded kernels. This article shows how each kind of change works, and how far we can vouch that the answers are still the same.</span><span lang="zh-CN">推理引擎其实在干两份活：决定怎么算，以及每个请求来了怎么跑。我们让 vLLM 把第一份活干一遍，录下它真正交给芯片的东西，再用一个很小的 C++ 运行时照着回放，第二份活由它来干。每一次发射都记了账以后，能动的地方有三处：核、调度，以及录下来的发射图本身。在昇腾上，每张卡有 864 条规则，删掉或替换了 1,724 个录下来的核。这篇讲每一种改法怎么做，以及改完以后，我们能在多大程度上保证答案没变。</span></p>
+  <p class="byline mono">sec4si · ZacharyZcR · 0Chencc · <a href="https://github.com/VirtualGPU/Ledger"><span lang="en">Ledger ↗</span><span lang="zh-CN">Ledger ↗</span></a></p>
+</header>
+
+<div class="prose">
+  <p><span lang="en">A player piano does not record sound. Its paper roll records which keys to press, and when. Feed the roll in again and the piece plays again. Our setup works the same way. vLLM, the most widely used open-source inference engine, arranges the piece and plays it once while we record. The roll holds every press: which kernel to launch, with what arguments, reading and writing which addresses. Our runtime turns the roll. Each request writes its own input into buffers at fixed addresses, so the same roll plays a new prompt. The model’s weights are the user’s own files, laid into memory by a recorded recipe; they are not on the roll.</span><span lang="zh-CN">自动钢琴录下来的不是声音。它的纸卷上记的是按哪个键、什么时候按，把纸卷再放一遍，曲子就又弹出来了。我们的做法也是这样。vLLM 是用得最广的开源推理引擎，由它来编曲，并且弹一遍，我们在旁边录。纸卷上记下每一次按键：发射哪个核、带什么参数、读写哪些地址。我们的运行时负责放纸卷。每个请求把自己的输入写进固定地址的缓冲区，所以同一卷纸能弹新的提示词。模型权重是用户自己的文件，按录下来的配方摆进显存，不在纸卷上。</span></p>
+  <p><span lang="en">The roll has a limit: it plays only what was recorded. A shape or configuration that was never recorded cannot be played, and the runtime refuses it rather than falling back to something else.</span><span lang="zh-CN">纸卷也有边界：只能弹录过的东西。没录过的形状或配置弹不了，运行时会直接拒绝，不会退回到别的路径去凑合。</span></p>
+  <p><span lang="en">Our <a href="/">home page</a> explains why inference is hard, and our <a href="/research/hetero/">first article</a> argued that moving data is the real bottleneck. This one is about the next step: finding out where one step of inference spends its time and its bandwidth, changing it, and showing that the change did not change the answer.</span><span lang="zh-CN">本站<a href="/">首页</a>讲了推理为什么难，<a href="/research/hetero/">第一篇文章</a>讲了搬数据才是真正的瓶颈。这一篇往下走一步：查出一步推理的时间和带宽花在了哪里，动手去改，再说明改动没有改变答案。</span></p>
+</div>
+<aside class="prose callout">
+  <h3><span lang="en">Four questions, four answers</span><span lang="zh-CN">四个问题，四个答案</span></h3>
+  <ol>
+    <li><span lang="en"><b>What are vLLM’s two jobs?</b> “Compiling”: building the model, picking and fusing kernels, laying out memory, capturing graphs, once for each shape. “Using”: queueing, batching, managing the KV cache, preparing inputs, launching and sampling, on every step. We keep the first and replace the second.</span><span lang="zh-CN"><b>vLLM 的两份活是什么？</b>“编译”：搭模型、选核和融合、排显存、捕获图，每种形状做一次。“使用”：排队、组批、管 KV 缓存、准备输入、触发图、采样，每一步都做。我们保留前者，替换后者。</span></li>
+    <li><span lang="en"><b>How do we know what to change?</b> By keeping a book of every launch. The same GEMM, with the same shape, took 194.6 µs or 147.3 µs depending on which kernel ran before it.</span><span lang="zh-CN"><b>怎么知道该改哪里？</b>给每一次发射记账。同一个 GEMM、同样的形状，跟在不同的核后面，一次要 194.6 µs，一次只要 147.3 µs。</span></li>
+    <li><span lang="en"><b>What can still change in a compiled launch graph?</b> Copies can go once pointers are redirected; writes nobody reads can go; runs of small kernels can become one; communication can be deduplicated or overlapped. On Ascend that is 864 rules per card, and 950 fewer launches across the four recorded graphs.</span><span lang="zh-CN"><b>已经编译好的发射图，还能改什么？</b>改掉指针，就能删掉拷贝；没人读的写入可以删；一串小核可以换成一个；通信可以去重、可以重叠。在昇腾上是每卡 864 条规则，四张录下来的图合计少发射 950 次。</span></li>
+    <li><span lang="en"><b>How do we know it is still right?</b> Three checks of different strength. Structural checks are not proofs. The deletions have token-level evidence; one of our fused kernels has numerical evidence; for the other fused kernels we have no per-kind numerical record yet, and we say so.</span><span lang="zh-CN"><b>怎么知道改完还是对的？</b>三道检查，强弱不同。结构检查不是证明。删除类的改动有输出 token 一致的证据；我们写的融合核里，有一个有数值证据；其余融合核，目前还没有逐类的数值记录，我们照实写出来。</span></li>
+  </ol>
+</aside>
+
+<div class="prose"><h2><span lang="en">1. One engine, two jobs</span><span lang="zh-CN">一、一个引擎，两份活</span></h2>
+  <p><span lang="en">Inside a running vLLM process, two very different kinds of work are mixed together. We call them “compiling” and “using”. This is our way of splitting it, not vLLM’s own module boundary; <code>torch.compile</code> is only one part of what we call compiling.</span><span lang="zh-CN">一个正在跑的 vLLM 进程里，混着两类很不一样的工作，我们分别叫它“编译”和“使用”。这是本文的归纳，不是 vLLM 官方的模块划分；<code>torch.compile</code> 只是我们所说的编译里的一部分。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="1">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">1.1</span>
+        <h3><span lang="en">Compile once, use on every step.</span><span lang="zh-CN">编译一次，每一步都在使用。</span></h3>
+        <p><span lang="en">Compiling decides how to compute: build the model, choose kernels (some prebuilt, some compiled on the spot), fuse operators, lay out memory, and capture graphs, once for each shape and configuration. Using runs each request: queue, batch, manage the KV cache, prepare inputs, launch the graphs, and sample, on every step while serving.</span><span lang="zh-CN">编译决定怎么算：搭模型、选核（有的预先编好，有的现场编译）、融合算子、排显存、捕获图，每种形状、每种配置做一次。使用负责把请求跑起来：排队、组批、管 KV 缓存、准备输入、触发图、采样，服务期间每一步都要做。</span></p>
+        <p><span lang="en">We let vLLM compile, and record what it hands over: the kernel binaries, the launch graph (order, arguments, dependencies), the memory layout, and a recipe for placing the weights. Choosing what to record is part of compiling too. Picking a different MoE backend before recording, for example, is a compile-side change.<sup><a href="#ref-5">5</a></sup></span><span lang="zh-CN">我们让 vLLM 去编译，录下它交出来的东西：核的二进制、发射图（顺序、参数、依赖）、内存布局，以及摆放权重的配方。录什么配置，也属于编译。比如录制前换一个 MoE 后端，就是编译那一侧的改动。<sup><a href="#ref-5">5</a></sup></span></p>
+        <p class="hint mono"><span lang="en">Split the engine apart.</span><span lang="zh-CN">把引擎拆开看。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">1.2</span>
+        <h3><span lang="en">The replay keeps up.</span><span lang="zh-CN">回放跟得上。</span></h3>
+        <p><span lang="en">On an NVIDIA DGX Spark (GB10) running Qwen3.8-27B with multi-token prediction (three drafts, so four tokens pass through the main model per step), batch 1: vLLM takes 120.88 ms per decode step with 0.36 ms of idle time between kernels. Our replay takes 120.65 ms with 0.29 ms idle. The replay figure is one run of nine steps from our internal records; a 0.2% gap means the same speed, not a faster one. On the prompts we recorded, the replay’s logits match the recording byte for byte at every step.</span><span lang="zh-CN">在 NVIDIA DGX Spark（GB10）上跑 Qwen3.8-27B，开多 token 预测（三个草稿，所以每步有四个 token 经过主模型），批大小 1：vLLM 每个解码步 120.88 ms，核与核之间空闲 0.36 ms；我们的回放每步 120.65 ms，空闲 0.29 ms。回放这组数来自内部记录，只跑了一次、九步。差 0.2% 只能叫同速，不能叫更快。在录过的提示词上，回放每一步的 logits 都和录制时逐字节相同。</span></p>
+        <p class="takeaway"><span lang="en">Replaying costs nothing. What it buys is a fixed, inspectable list of every launch, which we can measure and edit.</span><span lang="zh-CN">回放本身不花代价。它换来的，是一份固定的、能逐条查看的发射清单，可以拿来测，也可以拿来改。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">SCHEMATIC · GB10 RUNS</span><span lang="zh-CN">示意图 · GB10 实测</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose"><h2><span lang="en">2. Count before you cut</span><span lang="zh-CN">二、先算账，再动手</span></h2>
+  <p><span lang="en">To decide what to change, we built Ledger, an open-source tool that reads such a recording and keeps a book of every launch: which kernel ran, for how long, which memory it read and wrote, and which writes nobody read.<sup><a href="#ref-1">1</a></sup> It works on vLLM directly as well as on our replay. Everything in this chapter is in Ledger’s public case study for the GB10.<sup><a href="#ref-2">2</a></sup></span><span lang="zh-CN">为了判断该改哪里，我们做了 Ledger。这是一个开源工具，读这样一份录制，给每一次发射记一笔账：跑的是哪个核、跑了多久、读写了哪些内存、哪些写入没人读。<sup><a href="#ref-1">1</a></sup>它既能直接用在 vLLM 上，也能用在我们的回放上。本章的数据都在 Ledger 公开的 GB10 案例里。<sup><a href="#ref-2">2</a></sup></span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="2">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">2.1</span>
+        <h3><span lang="en">One step, one book.</span><span lang="zh-CN">一步，一本账。</span></h3>
+        <p><span lang="en">A decode step is 974 launches. Between them they stream 25.47 GB of weights. At the GB10’s measured ceiling of 252 GB/s, that alone needs at least 101.08 ms; the GPU is busy for 120.52 ms. Most of the step is reading weights, and about 19 ms is something else.</span><span lang="zh-CN">一个解码步有 974 次发射，加起来要读 25.47 GB 的权重。按 GB10 实测的带宽上限 252 GB/s，光这一项至少要 101.08 ms；GPU 实际忙了 120.52 ms。一步里大部分时间在读权重，另外约 19 ms 花在了别处。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">2.2</span>
+        <h3><span lang="en">The same kernel, a third slower.</span><span lang="zh-CN">同一个核，慢了三成。</span></h3>
+        <p><span lang="en">One FP8 GEMM, with the same code, grid, shape [6144, 5120] and type, runs 64 times a step. After an attention kernel it takes 147.3 µs. After the GDN kernel, a linear-attention layer that updates a recurrent state, it takes 194.6 µs. That is 47.3 µs more, 48 times a step: 2.27 ms. Summed by kernel name, the two cases blur into one average and the difference disappears.</span><span lang="zh-CN">有一个 FP8 GEMM，代码、网格、形状 [6144, 5120]、类型都一样，每步跑 64 次。跟在注意力核后面，它要 147.3 µs；跟在 GDN 核后面，要 194.6 µs。GDN 是一种线性注意力层，每步都要更新一份循环状态。每次多 47.3 µs，每步 48 次，就是 2.27 ms。如果按核的名字汇总，两种情况会被平均成一个数，差别就看不见了。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">2.3</span>
+        <h3><span lang="en">The bill for someone else’s writes.</span><span lang="zh-CN">替别人的写入买单。</span></h3>
+        <p><span lang="en">To find the cause we ran the GEMM alone, after first writing a set amount of data. With nothing written it took 147.5 µs; after 24 MB, 213.2 µs, and no worse beyond that, since 24 MB is the size of the L2 cache. Data written but not yet sent on to memory sits dirty in L2, and the next kernel pays to write it back. The GDN kernel leaves 12.6 MB of state per layer.</span><span lang="zh-CN">为了找原因，我们让这个 GEMM 单独跑，跑之前先写入一定量的数据。什么都不写时它要 147.5 µs；写 24 MB 之后要 213.2 µs，再多也不更慢，因为 L2 缓存正好是 24 MB。写进去、还没写回显存的数据，会以脏数据的形式留在 L2 里，由下一个核花时间把它写回去。GDN 核每层要留下 12.6 MB 的状态。</span></p>
+        <p class="hint mono"><span lang="en">Step through the amounts written.</span><span lang="zh-CN">逐个看写入量。</span></p>
+        <p class="takeaway"><span lang="en">The book points at where the time goes. Deciding whether to fix it in a kernel, in the scheduling or in the graph is still our call.</span><span lang="zh-CN">账本指出时间花在了哪里。在核里改、在调度里改，还是在图上改，仍然要我们自己判断。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">DATA: LEDGER · GB10 × QWEN3.8-27B</span><span lang="zh-CN">数据：LEDGER · GB10 × QWEN3.8-27B</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose"><h2><span lang="en">3. Two of the three places: kernels and scheduling</span><span lang="zh-CN">三、三处里的两处：核和调度</span></h2>
+  <p><span lang="en">The first place to change is a kernel. Kernels come from the compile side, so a better kernel goes back upstream: patch vLLM’s existing kernel, record again, and the replay picks it up. We do not write these kernels from scratch. The GDN state from the last chapter is our example.</span><span lang="zh-CN">第一处能改的是核。核出自编译那一侧，所以更好的核要回到上游去改：在 vLLM 现有的核上打补丁，重新录一遍，回放自然就用上了。这类核我们不从零写。上一章的 GDN 状态就是例子。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="3">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">3.1</span>
+        <h3><span lang="en">Unread, but not deletable.</span><span lang="zh-CN">没人读，但删不掉。</span></h3>
+        <p><span lang="en">Each step checks four tokens, the last accepted one plus three drafts, and the GDN kernel stores its state after each of them: 606 MB a step across 48 layers. The next step reads only one of the four copies, the one after the last accepted token. The other three, 453 MB, are never read.</span><span lang="zh-CN">每一步要验证四个 token：上一个已接受的，加上三个草稿。GDN 核在每一个之后都存一份状态，48 层加起来每步 606 MB。下一步只读其中一份，也就是最后一个被接受的 token 之后的那份。另外三份共 453 MB，从来没人读。</span></p>
+        <p><span lang="en">Yet none of it can simply be deleted. Which copy will be read depends on how many drafts the main model accepts, and that is not known when the copies are written. In the whole step, the writes that could just be dropped come to 3.4 MB, none of them GDN state.</span><span lang="zh-CN">可这些一个字节都不能直接删。哪一份会被读，取决于主模型接受了几个草稿，而写的时候还不知道。整步算下来，能直接删掉的写入只有 3.4 MB，而且都不是 GDN 的状态。</span></p>
+        <p class="hint mono"><span lang="en">Pick how many drafts are accepted.</span><span lang="zh-CN">选接受几个草稿。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">3.2</span>
+        <h3><span lang="en">Write later instead.</span><span lang="zh-CN">换个办法：晚点再写。</span></h3>
+        <p><span lang="en">The fix is to defer the writes. Store the state after the first token only, record the inputs of the other three, and at the start of the next step, once the count is known, redo the accepted ones. The idea comes from two open pull requests for vLLM’s Triton kernels by another contributor;<sup><a href="#ref-3">3</a></sup> we ported it to the fused CUDA kernel and submitted it upstream as #69160, not yet merged.<sup><a href="#ref-4">4</a></sup> The redo uses the same per-token update, so the outputs are bit-identical, and greedy accuracy on GSM8K stays at 0.975 either way.</span><span lang="zh-CN">办法是晚点再写：只存第一个 token 之后的状态，其余三个只记下输入，等下一步开头知道接受了几个，再把接受的那几个补算一遍。这个思路来自另一位贡献者给 vLLM 的 Triton 核提的两个 PR，目前都还开着；<sup><a href="#ref-3">3</a></sup>我们把它移植到融合的 CUDA 核上，作为 #69160 提交给了上游，还没有合并。<sup><a href="#ref-4">4</a></sup>补算用的是同一个逐 token 的更新，所以输出逐位相同；GSM8K 上贪心解码的准确率两边都是 0.975。</span></p>
+        <p><span lang="en">On vLLM main, serving throughput rose 1.3%, 5.2% and 7.5% with 1, 4 and 8 requests at a time, one run each. These are numbers for the upstream patch, not for our runtime. It also helps the GEMM from the last chapter: in a probe that stored only one copy, that GEMM dropped from 194.7 to 162.7 µs.</span><span lang="zh-CN">在 vLLM 主线上，同时 1、4、8 个请求时，服务吞吐分别提高 1.3%、5.2%、7.5%，每个点只跑了一次。这些是上游补丁的成绩，不是我们运行时的成绩。它也帮到了上一章那个 GEMM：在一个只存一份状态的探针里，那个 GEMM 从 194.7 µs 降到了 162.7 µs。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">DATA: LEDGER · VLLM #69160</span><span lang="zh-CN">数据：LEDGER · VLLM #69160</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose">
+  <p><span lang="en">The second place is scheduling, and it only touches the using side; the roll stays the same. Once Python and PyTorch are out of the serving process, our runtime prepares inputs and tokenizes away from the critical path, keeps host-side copies from growing with the context length, overlaps the draft model with the main model, and checks the drafts on the device. On the GB10 there was little left to win here: vLLM already leaves the GPU idle for only 0.36 ms of each step, not counting the host’s time between steps. On Ascend we have not yet measured this part on equal terms with vLLM, so we give no number for it.</span><span lang="zh-CN">第二处是调度，它只动“使用”那一侧，纸卷不变。服务进程里去掉 Python 和 PyTorch 以后，我们的运行时把准备输入和分词挪出关键路径，让主机侧的拷贝不再随上下文长度增长，让草稿模型和主模型重叠着跑，并在设备上验证草稿。在 GB10 上这里已经没剩多少可挣的：vLLM 每步只让 GPU 空闲 0.36 ms，这还不算两步之间主机的时间。在昇腾上，这部分还没有和 vLLM 做过同口径的对比，所以这里不给数字。</span></p>
+</div>
+
+<div class="prose"><h2><span lang="en">4. Rewriting the launch graph</span><span lang="zh-CN">四、改发射图</span></h2>
+  <p><span lang="en">The third place is the roll itself. By the time we have the recording, the kernels are compiled and we cannot see vLLM’s high-level operator graph. But we can see something more concrete: every launch, its kernel, its arguments, the addresses it touches, and what it depends on. That is enough to delete and replace launches directly. The price is that the rewrites are tied to one upstream version: when vLLM changes, we record again and check every rule again.</span><span lang="zh-CN">第三处是纸卷本身。拿到录制的时候，核已经编好了，vLLM 的高层算子图我们看不到。但能看到更具体的东西：每一次发射用的是哪个核、带什么参数、碰哪些地址、依赖谁。这就足够直接删掉或替换发射了。代价是这些改动和上游的某个版本绑死：vLLM 一变，就要重录，每条规则都要重新检查。</span></p>
+  <p><span lang="en">We do this at scale on Ascend, where it is part of our product: eight Ascend 910B cards serving DeepSeek-V4-Flash with 4-bit weights, two copies of the model, each split over four cards. On the GPU we have tried it once, in section 4.7.</span><span lang="zh-CN">大规模的改图在昇腾上，是我们产品的一部分：八张昇腾 910B 跑 4 bit 权重的 DeepSeek-V4-Flash，模型放两份，每份切在四张卡上。在 GPU 上我们只试过一次，见 4.7 节。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="4">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">4.1</span>
+        <h3><span lang="en">Delete a copy, move a pointer.</span><span lang="zh-CN">删掉拷贝，改掉指针。</span></h3>
+        <p><span lang="en">A writes X, a copy moves X to Y, and B reads Y. Either have A write straight into Y, or have B read X; the copy goes. Deleting the node is not enough: a neighbouring kernel’s or a communication call’s pointer has to change, or B reads whatever Y held before.</span><span lang="zh-CN">A 写 X，拷贝把 X 搬到 Y，B 读 Y。要么让 A 直接写进 Y，要么让 B 直接读 X，拷贝就可以删。光删节点不够：还得改相邻那个核或那次通信的指针，否则 B 读到的是 Y 里原来的东西。</span></p>
+        <p class="hint mono"><span lang="en">Try both directions, then forget the pointer.</span><span lang="zh-CN">试两个方向，再试试漏改指针。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">4.2</span>
+        <h3><span lang="en">Delete a write nobody reads.</span><span lang="zh-CN">删掉没人读的写入。</span></h3>
+        <p><span lang="en">Some buffers are cleared to zero and then overwritten in full before anyone reads them. The clear can go, provided nothing touches the buffer in between and the overwrite really covers all of it. The GDN state is the opposite case: there, whether a write is read depends on what happens later.</span><span lang="zh-CN">有些缓冲区先被清零，还没人读，就被整块覆盖了。清零可以删，前提是中间没人碰过这块内存，覆盖也确实是完整的。GDN 的状态正好相反：那里一次写入有没有人读，取决于以后发生的事。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">4.3</span>
+        <h3><span lang="en">Many small kernels, one launch.</span><span lang="zh-CN">一串小核，一次发射。</span></h3>
+        <p><span lang="en">Runs of tiny kernels, such as the five that route tokens to experts, are replaced by one fused kernel that we wrote, in Triton for Ascend or in Ascend C. This is more than shrinking the graph: it brings in new code, and new code has to be checked on its own.</span><span lang="zh-CN">一串很小的核，比如把 token 分给专家的那五个，换成一个我们自己写的融合核，用 Ascend 版的 Triton 或 Ascend C 写成。这不只是让图变小：它引入了新代码，新代码要单独验证。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">4.4</span>
+        <h3><span lang="en">Communication, too.</span><span lang="zh-CN">通信也能改。</span></h3>
+        <p><span lang="en">On Ascend, collective communication is its own kind of operation in the recording, so it can be rewritten as well. One gather across four cards turned out to be a contiguous slice of another gather across all eight, so the smaller one goes and its readers read the slice. Pairs of exchanges whose buffers do not overlap stop waiting for each other. We skip one case on purpose: on large prefill chunks, the extra synchronisation a deduplication would need serializes more than it saves.</span><span lang="zh-CN">在昇腾上，集合通信在录制里是单独的一类操作，所以也能改。有一次在四张卡之间的收集，结果正好是另一次在全部八张卡之间收集的结果里连续的一段，于是删掉小的那次，读它的核改读那一段。缓冲区互不相交的两次通信，不再一个等一个。有一种情况我们故意不改：在大块的预填充上，去重需要补的同步带来的串行化，比省下的还多。</span></p>
+        <p class="takeaway"><span lang="en">Every rewrite needs two things: a pattern to find, and the conditions under which it is safe. The second is where the work is.</span><span lang="zh-CN">每一种改法都要两样东西：要找的模式，以及它安全成立的条件。功夫都在后一样上。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">SCHEMATIC · COUNTS FROM OUR ASCEND RUNTIME</span><span lang="zh-CN">示意图 · 数量取自我们的昇腾运行时</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose"><h3><span lang="en">4.5 How much changed</span><span lang="zh-CN">4.5 改了多少</span></h3>
+  <p><span lang="en">Each card applies 864 rules. Not all of them are fusions: 274 delete a launch outright, and 590 replace several launches with new ones. Together they skip 1,724 recorded kernels, but the replacements launch 774 new ones, because one of our kernels runs in two stages. Net, there are 950 fewer launches. These counts are per card and add up all four recorded graphs: the main model and the drafts, each in two sizes. A single step runs one main-model graph and one draft graph, so a step saves fewer launches than that; we have not counted how many.</span><span lang="zh-CN">每张卡应用 864 条规则。它们并不都是融合：274 条是直接删掉一次发射，590 条是把几次发射换成新的。合起来跳过了 1,724 个录下来的核，但替换进来的新核又发射了 774 次，因为我们有一个核分两段跑。净算下来少了 950 次发射。这些数是每张卡的，并且是四张录下来的图加在一起：主模型和草稿各有两个尺寸。一步只走一张主模型的图和一张草稿的图，所以每一步省下的发射比这少，具体少多少我们没有数过。</span></p>
+  <p><span lang="en">Fewer launches is not the only goal. One rule kind swaps two kernels for two of our own and saves no launches at all; it pays off because our kernels are faster. An earlier version that replaced only the first of the two was measured on one card: the vendor’s kernel took 37.1 µs, ours 15.4 to 22.9 µs depending on the number of rows (internal record).</span><span lang="zh-CN">少发射几次也不是唯一的目标。有一类规则是拿我们自己的两个核换掉原来的两个，一次发射都没省，收益来自新核更快。早一版只换了两个里的第一个，在单卡上测过：厂商的核要 37.1 µs，我们的按行数不同要 15.4 到 22.9 µs（内部记录）。</span></p>
+</div>
+<div class="prose"><div class="stage inline">
+  <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">DATA: OUR ASCEND RUNTIME · PER CARD</span><span lang="zh-CN">数据：我们的昇腾运行时 · 每张卡</span></div>
+  <div class="stage-scenes"></div>
+</div></div>
+
+<div class="prose"><h3><span lang="en">4.6 How we know it is still right</span><span lang="zh-CN">4.6 怎么知道改完还是对的</span></h3>
+  <p><span lang="en">A recording gives a rewrite something most compiler work does not have: the exact answers the original program produced. We check against it in three stages, and they are not equally strong.</span><span lang="zh-CN">录制给改图带来了一样大多数编译器工作没有的东西：原程序算出来的确切答案。我们分三道检查去对照它，这三道的强弱并不一样。</span></p>
+  <ol>
+    <li><span lang="en"><b>Offline, finding candidates.</b> A rule matches kernel types, arguments, address ranges, streams and order, plus checks specific to the pattern. After deleting a copy, for instance, it checks that the source is not used again, looking ahead a bounded number of operations. These checks catch the cases we thought of. They are not a proof of equivalence.</span><span lang="zh-CN"><b>离线找候选。</b>一条规则要匹配核的类型、参数、地址范围、所在的流和先后顺序，再加上针对这种模式的检查。比如删掉一次拷贝之后，要往后看有限的若干个操作，确认源地址不会再被用到。这些检查能抓住我们想到了的情况，但不是等价性的证明。</span></li>
+    <li><span lang="en"><b>At load time.</b> Every kernel a rule touches must carry exactly the recorded arguments (compared by SHA-256) and addresses, or the runtime refuses to start. All eight cards must agree on the structure.</span><span lang="zh-CN"><b>加载时核对。</b>规则动到的每一个核，参数（按 SHA-256 比对）和地址都必须和录制时一模一样，否则运行时拒绝启动。八张卡的结构也必须一致。</span></li>
+    <li><span lang="en"><b>On the hardware, comparing numbers.</b> This is where the evidence is uneven:</span><span lang="zh-CN"><b>上机比数值。</b>这一道的证据强弱不一：</span></li>
+  </ol>
+  <table>
+    <thead><tr><th><span lang="en">Rules</span><span lang="zh-CN">规则</span></th><th><span lang="en">Evidence</span><span lang="zh-CN">证据</span></th></tr></thead>
+    <tbody>
+      <tr><td><span lang="en">Deletions (274)</span><span lang="zh-CN">删除类（274 条）</span></td><td><span lang="en">192 requests × 1,024 output tokens, all 196,608 tokens identical to the previous version without these rules; with one request at a time, identical with rewriting on and off in 3 of 3 runs. These compare output tokens with an earlier version of our runtime, not intermediate tensors with the recording.</span><span lang="zh-CN">192 个请求 × 1,024 个输出 token，全部 196,608 个 token 和没有这批规则的上一版完全一致；一次只跑一个请求时，开、关改图 3 次比较 3 次一致。比的是输出 token、对照的是我们运行时的上一版，不是逐个中间张量对照录制。</span></td></tr>
+      <tr><td><span lang="en">One fused kernel, since superseded</span><span lang="zh-CN">一个融合核（后来被替换）</span></td><td><span lang="en">Against an FP64 reference, on one card, 14 to 32 rows: 99.994% of BF16 outputs bit-identical, none off by more than 1 ULP (one step in the last binary digit).</span><span lang="zh-CN">单卡、14 到 32 行，对照 FP64 参考：BF16 输出 99.994% 逐位相同，没有一个差得超过 1 ULP（最后一位二进制位上差一格）。</span></td></tr>
+      <tr><td><span lang="en">The other fused kernels (590)</span><span lang="zh-CN">其余融合核（590 条）</span></td><td><span lang="en">No per-kind numerical record yet. All benchmark requests completed, which says nothing about the numbers. Adding these checks is our next step.</span><span lang="zh-CN">目前还没有逐类的数值记录。压测请求全部跑完了，但这说明不了数值对不对。补上这些检查是我们的下一步。</span></td></tr>
+    </tbody>
+  </table>
+  <p><span lang="en">A recording also has a limit as a source of truth: agreement on the inputs we tried does not prove agreement on every input. And a rewrite that allows approximation, like the one in the next section, cannot be held to bit-for-bit agreement at all; it needs its own measure of quality.</span><span lang="zh-CN">把录制当真值也有边界：在测过的输入上一致，不能证明在任意输入上都一致。而允许近似的改动，比如下一节那个，根本不能用逐位一致来要求，得另定衡量质量的标准。</span></p>
+
+  <h3><span lang="en">4.7 Once on the GPU: a smaller draft head</span><span lang="zh-CN">4.7 在 GPU 上试一次：缩小草稿头</span></h3>
+  <p><span lang="en">Back on the GB10, Ledger found the model’s output layer, the head that scores all 248,000 vocabulary entries, read four times a step: once by the main model and once for each of the three drafts, 5.6 ms each time. The drafts only propose tokens, and the main model checks every one, so a draft head that scores only part of the vocabulary can cost acceptance but never correctness. In our replay we replaced the drafts’ head GEMM with our own FP8 kernel that scores only the first 32,768 entries. This is an experiment, not part of our runtime, and the idea is not ours: it is the static vocabulary of FR-Spec.<sup><a href="#ref-6">6</a></sup></span><span lang="zh-CN">回到 GB10。Ledger 发现，模型的输出层，也就是给 24.8 万个词逐个打分的那一层，每步被读了四遍：主模型一遍，三个草稿各一遍，每遍 5.6 ms。草稿只负责提议，每一个都要经过主模型验证，所以只给部分词表打分的草稿头，最多让接受的草稿变少，不会让结果出错。我们在回放里把草稿头的 GEMM 换成了自己写的 FP8 核，只给前 32,768 个词打分。这是一个实验，没有进我们的运行时；思路也不是我们的，来自 FR-Spec 的静态词表。<sup><a href="#ref-6">6</a></sup></span></p>
+  <p><span lang="en">Each step got 14.3 ms shorter, close to the 16.8 ms the book predicted. But a few more drafts were rejected, so the real gain is smaller: 9% more tokens per second with greedy decoding, with identical output, and 13% with sampling. This was batch 1, one English prompt, 200 tokens a request. Other languages were not tested, and work upstream reports that a fixed 32k list loses a third of the acceptance length on multilingual prompts.<sup><a href="#ref-7">7</a></sup></span><span lang="zh-CN">每一步缩短了 14.3 ms，接近账本预测的 16.8 ms。但被拒的草稿多了一些，所以真实收益小一些：贪心解码每秒 token 多 9%，输出一字不差；采样多 13%。测试条件是批大小 1、一条英文提示词、每次请求 200 个 token。别的语言没测过；上游有工作报告，固定的 32k 词表在多语言提示词上会损失三分之一的接受长度。<sup><a href="#ref-7">7</a></sup></span></p>
+</div>
+<div class="prose"><div class="stage inline">
+  <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">DATA: LEDGER · GB10 × QWEN3.8-27B</span><span lang="zh-CN">数据：LEDGER · GB10 × QWEN3.8-27B</span></div>
+  <div class="stage-scenes"></div>
+</div></div>
+
+<div class="prose">
+  <h2><span lang="en">Compared with earlier work</span><span lang="zh-CN">和已有工作比</span></h2>
+  <ul>
+    <li><span lang="en"><b>Nimble</b> also schedules GPU work ahead of time and replays it, to remove the framework’s scheduling overhead and to run independent work on parallel streams.<sup><a href="#ref-8">8</a></sup> That is close to our second part. Its first author, Woosuk Kwon, later led the vLLM paper. We take the same idea one level further down: we do not regenerate the work from a model, we replay what a production engine actually launched, and then edit it.</span><span lang="zh-CN"><b>Nimble</b> 也是提前排好 GPU 上的工作再回放，用来去掉框架的调度开销，并让互不相干的工作在多个流上并行。<sup><a href="#ref-8">8</a></sup>这和我们的第二部分很接近。它的第一作者 Woosuk Kwon，后来正是 vLLM 论文的第一作者。我们把同样的思路再往下挪了一层：不从模型重新生成这些工作，而是回放一个生产引擎实际发射过的东西，然后在上面改。</span></li>
+    <li><span lang="en"><b>Graph rewriting</b> is a mature research area, but it usually works on the operator graph before kernels are chosen. Tensat searches the space of equivalent rewrites with equality saturation.<sup><a href="#ref-9">9</a></sup> Mirage searches across the kernel, thread-block and thread levels, generates new kernels, and verifies them with a probabilistic equivalence check.<sup><a href="#ref-10">10</a></sup> Our rules work after compilation, on concrete launches, with checks that are narrower than Mirage’s, but against the answers the original engine actually produced.</span><span lang="zh-CN"><b>图重写</b>是一个成熟的研究方向，但通常发生在选核之前的算子图上。Tensat 用等式饱和去搜索等价的改写。<sup><a href="#ref-9">9</a></sup>Mirage 在核、线程块、线程三个层次上一起搜索，还会生成新核，并用概率性的等价验证来检查。<sup><a href="#ref-10">10</a></sup>我们的规则作用在编译之后、具体的发射上，检查比 Mirage 的窄，但对照的是原引擎实际算出来的答案。</span></li>
+  </ul>
+
+  <h2><span lang="en">Fair warnings</span><span lang="zh-CN">需要说明的几点</span></h2>
+  <ul>
+    <li><span lang="en"><b>Tied to a version.</b> Every rewrite depends on one recording of one upstream version. When vLLM changes, we record again and re-check every rule. How many rules survive an upgrade on their own, we have not measured yet.</span><span lang="zh-CN"><b>和版本绑死。</b>每一处改动都依赖某个上游版本的一份录制。vLLM 一变，就要重录，每条规则都要重新检查。升级以后有多少条规则能自动重新成立，我们还没有测。</span></li>
+    <li><span lang="en"><b>Only what was recorded.</b> Shapes and configurations that were never recorded cannot run.</span><span lang="zh-CN"><b>只能跑录过的。</b>没录过的形状和配置跑不了。</span></li>
+    <li><span lang="en"><b>Uneven evidence.</b> Structural checks are not proofs, and the numerical checks so far cover the deletions and one fused kernel, as listed in section 4.6.</span><span lang="zh-CN"><b>证据强弱不一。</b>结构检查不是证明；数值上，目前只覆盖了删除类改动和一个融合核，见 4.6 节。</span></li>
+    <li><span lang="en"><b>One machine, one model on the GPU.</b> The GB10 results are batch 1 on one model; the draft-head test used one English prompt; small gains can be masked by the GB10’s power cap and clock drift. That the replay runs at the same speed rests on one internal run.</span><span lang="zh-CN"><b>GPU 上只有一台机器、一个模型。</b>GB10 的结果都是一个模型、批大小 1；缩小草稿头只测了一条英文提示词；小的收益可能被 GB10 的功耗上限和时钟漂移盖过去。回放同速，依据的是一次内部运行。</span></li>
+    <li><span lang="en"><b>The Ascend numbers are internal.</b> Counts and checks come from our own runtime and records and cannot yet be reproduced from outside. We give no speed comparison with vLLM on Ascend here; we will publish one once both sides have been measured on equal terms.</span><span lang="zh-CN"><b>昇腾的数据来自内部。</b>规则数量和检查结果来自我们自己的运行时和记录，外部暂时无法复现。这里不给昇腾上和 vLLM 的速度对比，等双方按同一口径测完再发。</span></li>
+    <li><span lang="en"><b>Ours.</b> Ledger is our project, and the vLLM pull requests cited here (#69160, #69355, #69595) are ours. None has been merged.</span><span lang="zh-CN"><b>都出自我们。</b>Ledger 是我们的项目，文中提到的 vLLM PR（#69160、#69355、#69595）也是我们提交的，目前都还没有合并。</span></li>
+  </ul>
+
+  <h2><span lang="en">What comes next</span><span lang="zh-CN">接下来</span></h2>
+  <ul>
+    <li><span lang="en"><b>Check every fused kernel numerically</b>, kind by kind, against the recording.</span><span lang="zh-CN"><b>逐类给融合核补上数值检查</b>，对照录制。</span></li>
+    <li><span lang="en"><b>Upgrade and count</b> how many rules hold on a new vLLM version without changes.</span><span lang="zh-CN"><b>升级一次上游</b>，数一数有多少条规则不用改就能成立。</span></li>
+    <li><span lang="en"><b>Measure on equal terms</b> against vLLM on Ascend, and how much each of the three parts contributes.</span><span lang="zh-CN"><b>同口径实测</b>昇腾上和 vLLM 的对比，以及三部分各贡献了多少。</span></li>
+  </ul>
+</div>
+
+<section class="references">
+  <h2><span lang="en">REFERENCES</span><span lang="zh-CN">参考文献</span></h2>
+  <ol>
+    <li id="ref-1">Ledger: <a href="https://github.com/VirtualGPU/Ledger">github.com/VirtualGPU/Ledger</a>.</li>
+    <li id="ref-2">Ledger case study, decode on DGX Spark with Qwen3.8-27B NVFP4: <a href="https://github.com/VirtualGPU/Ledger/tree/main/case-studies/gb10-qwen3.8-27b">case-studies/gb10-qwen3.8-27b</a>; the GEMM and L2 measurements: <a href="https://github.com/VirtualGPU/Ledger/blob/main/docs/reading-reports.md">docs/reading-reports.md</a>.</li>
+    <li id="ref-3">vLLM pull requests <a href="https://github.com/vllm-project/vllm/pull/61434">#61434</a> and <a href="https://github.com/vllm-project/vllm/pull/64325">#64325</a>: deferred GDN state stores in the Triton kernels.</li>
+    <li id="ref-4">vLLM issue <a href="https://github.com/vllm-project/vllm/issues/69152">#69152</a> and pull request <a href="https://github.com/vllm-project/vllm/pull/69160">#69160</a>.</li>
+    <li id="ref-5">vLLM pull request <a href="https://github.com/vllm-project/vllm/pull/69355">#69355</a> (MoE backend on SM12x); see also <a href="https://github.com/vllm-project/vllm/pull/69595">#69595</a> (row-chunked GEMMs on GB10).</li>
+    <li id="ref-6">Zhao et al. <a href="https://arxiv.org/abs/2502.14856">“FR-Spec: Accelerating Large-Vocabulary Language Models via Frequency-Ranked Speculative Sampling”</a> (2025); in vLLM: issue <a href="https://github.com/vllm-project/vllm/issues/58578">#58578</a>.</li>
+    <li id="ref-7">vLLM issue <a href="https://github.com/vllm-project/vllm/issues/67220">#67220</a>: context-aware sparse LM head for MTP drafts.</li>
+    <li id="ref-8">Kwon et al. <a href="https://arxiv.org/abs/2012.02732">“Nimble: Lightweight and Parallel GPU Task Scheduling for Deep Learning”</a> (NeurIPS 2020).</li>
+    <li id="ref-9">Yang et al. <a href="https://arxiv.org/abs/2101.01332">“Equality Saturation for Tensor Graph Superoptimization”</a> (2021).</li>
+    <li id="ref-10">Wu et al. <a href="https://arxiv.org/abs/2405.05751">“Mirage: A Multi-Level Superoptimizer for Tensor Programs”</a> (OSDI 2025).</li>
+  </ol>
+</section>
+</main>
+
+<footer class="mono"><a class="footer-brand" href="https://sec4.si/">SEC4.SI / SECURITY FOR SI</a><span class="research-labels">LLM / INFERENCE / AGENT</span><div class="footer-links"><a href="https://metric.sec4.si/privacy" rel="noreferrer">访问数据说明</a><a href="https://benchmark.sec4.si/">Benchmark ↗</a><a href="https://lens.sec4.si/">Lens ↗</a><span>© 2026 SEC4SI</span></div><a class="site-address" href="https://infer.sec4.si/">infer.sec4.si</a></footer>
+<script type="module" src="./article.js"></script></body></html>
