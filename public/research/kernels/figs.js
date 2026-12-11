@@ -17,15 +17,17 @@ function text(root, attrs, content) {
 }
 
 function note(root, y, content, color) {
-  const cjk = /[\u4e00-\u9fff]/.test(content);
-  const max = cjk ? 38 : 70;
-  const lines = [];
-  if (cjk) for (let i = 0; i < content.length; i += max) lines.push(content.slice(i, i + max));
-  else content.split(' ').forEach(word => {
-    if (lines.length && (lines.at(-1) + ' ' + word).length <= max) lines[lines.length - 1] += ' ' + word;
-    else lines.push(word);
-  });
-  lines.forEach((line, k) => text(root, { class: 'fig-note', x: 40, y: y + k * 17, style: color ? `fill:${color}` : '' }, line));
+  const cjk = /[\u3000-\u9fff\uff00-\uffef]/;
+  const narrow = matchMedia('(max-width: 820px)').matches; // mobile CSS bumps fig-note to 15px
+  const max = (cjk.test(content) ? 76 : 70) - (narrow ? 14 : 0); // width units: CJK = 2, others = 1
+  const width = str => [...str].reduce((n, ch) => n + (cjk.test(ch) ? 2 : 1), 0);
+  const tokens = content.match(/[\u3000-\u9fff\uff00-\uffef]|[^\s\u3000-\u9fff\uff00-\uffef]+|\s+/g);
+  const lines = [''];
+  for (const tok of tokens) {
+    if (lines.at(-1) && width(lines.at(-1) + tok) > max) lines.push(tok.trim() ? tok : '');
+    else lines[lines.length - 1] += tok;
+  }
+  lines.forEach((line, k) => text(root, { class: 'fig-note', x: 40, y: y + k * 17, style: color ? `fill:${color}` : '' }, line.trim()));
 }
 
 function arrow(root, x1, y1, x2, y2, color = '#ffffff55') {
@@ -40,11 +42,11 @@ function arrow(root, x1, y1, x2, y2, color = '#ffffff55') {
 // ---------- 1.1 Roofline: H100 FP16 vs FP8 ----------
 
 const OPS = [
-  { name: ['RMSNorm', 'RMSNorm'], ai: 0.5, dy: -16 },
-  { name: ['Decode GEMV (B=1)', '解码 GEMV (B=1)'], ai: 1.0, dy: 20 },
-  { name: ['Decode Attn', '解码注意力'], ai: 4.0, dy: -16 },
-  { name: ['Prefill GEMM (B=512)', '预填充 GEMM (B=512)'], ai: 410, dy: 20 },
-  { name: ['Large GEMM (4096)', '大矩阵乘 (4096)'], ai: 1365, dy: -16 },
+  { name: ['RMSNorm', 'RMSNorm'], ai: 0.5 },
+  { name: ['Decode GEMV (B=1)', '解码 GEMV (B=1)'], ai: 1.0 },
+  { name: ['Decode Attn', '解码注意力'], ai: 4.0 },
+  { name: ['Prefill GEMM (B=512)', '预填充 GEMM (B=512)'], ai: 410 },
+  { name: ['Large GEMM (4096)', '大矩阵乘 (4096)'], ai: 1365 },
 ];
 
 export function roofline(scene, caption) {
@@ -52,7 +54,7 @@ export function roofline(scene, caption) {
   const layer = svg('g', {}, root);
   const x0 = 64, x1 = 600, y0 = 310, y1 = 64;
   const loX = -0.6, hiX = 3.6; // 0.25 to 3981 FLOP/B
-  const loY = 0, hiY = 3.5;    // 1 to 3162 TFLOP/s
+  const loY = -0.25, hiY = 4;  // 0.56 to 10000 TFLOP/s
   const X = v => x0 + (x1 - x0) * (Math.log10(v) - loX) / (hiX - loX);
   const Y = v => y0 - (y0 - y1) * (Math.log10(v) - loY) / (hiY - loY);
   const BW = 3.35; // TB/s = TFLOP/s per (FLOP/B)
@@ -82,42 +84,44 @@ export function roofline(scene, caption) {
     text(layer, { class: 'fig-note', x: x1, y: y0 + 38, 'text-anchor': 'end' }, t('arithmetic intensity (FLOP / Byte)', '算术强度（FLOP / 字节）'));
     text(layer, { class: 'fig-note', x: x0 + 6, y: y1 - 8 }, 'TFLOP/s');
 
-    // Memory-bound / compute-bound region labels
+    // Memory-bound / compute-bound regions
     const rx = X(ridge), ry = Y(peak);
     svg('rect', { x: x0, y: y1, width: rx - x0, height: y0 - y1, fill: `${C.warn}09` }, layer);
     svg('rect', { x: rx, y: y1, width: x1 - rx, height: y0 - y1, fill: `${col}09` }, layer);
     svg('path', { d: `M${rx} ${ry}V${y0}`, stroke: C.warn, 'stroke-dasharray': '4 4' }, layer);
-
+    svg('path', { d: `M${x0} ${ry}H${rx}`, stroke: `${col}66`, 'stroke-dasharray': '2 4' }, layer);
     text(layer, { class: 'fig-note', x: x0 + 12, y: y1 + 18, style: `fill:${C.warn}` }, t('MEMORY-BOUND', '带宽受限区'));
-    text(layer, { class: 'fig-note', x: rx + 10, y: y1 + 18, style: `fill:${col}` }, t('COMPUTE-BOUND', '算力受限区'));
+    text(layer, { class: 'fig-note', x: x1 - 8, y: ry + 20, 'text-anchor': 'end', style: `fill:${col}` }, t('COMPUTE-BOUND', '算力受限区'));
+    text(layer, { class: 'fig-note', x: x0 + 12, y: ry - 6, style: `fill:${col}` },
+      t(`peak ${peak.toLocaleString('en')} TFLOP/s`, `峰值 ${peak.toLocaleString('en')} TFLOP/s`));
 
     // Roofline polyline
-    const xStart = X(1 / BW);
     svg('path', {
-      d: `M${xStart} ${Y(1)} L${rx} ${ry} L${x1} ${ry}`,
+      d: `M${x0} ${Y(Math.pow(10, loX) * BW)} L${rx} ${ry} L${x1} ${ry}`,
       fill: 'none', stroke: col, 'stroke-width': 2.5,
     }, layer);
 
-    // Ridge annotation
+    // Ridge annotation: at the foot of the dashed line, on the memory-bound side
     svg('circle', { cx: rx, cy: ry, r: 5, fill: C.warn }, layer);
-    text(layer, { class: 'fig-note', x: rx - 8, y: ry - 10, 'text-anchor': 'end', style: `fill:${C.warn}` },
+    text(layer, { class: 'fig-note', x: rx - 6, y: y0 - 10, 'text-anchor': 'end', style: `fill:${C.warn}` },
       t(`ridge ${Math.round(ridge)} FLOP/B`, `拐点 ${Math.round(ridge)} FLOP/B`));
-    text(layer, { class: 'fig-note', x: x1 - 4, y: ry - 8, 'text-anchor': 'end', style: `fill:${col}` },
-      `${peak.toLocaleString('en')} TFLOP/s`);
 
-    // Operator dots (FP8 halves bytes -> doubles arithmetic intensity)
+    // Operator dots (FP8 halves bytes -> doubles arithmetic intensity).
+    // Memory-bound labels sit below-right of the slope; compute-bound labels stack above the roof.
     const scale = mode === 0 ? 1 : 2;
+    let above = 0;
     for (const op of OPS) {
       const ai = op.ai * scale;
-      const perf = Math.min(peak, ai * BW);
-      const px = X(ai), py = Y(perf);
+      const px = X(ai), py = Y(Math.min(peak, ai * BW));
       const memBound = ai < ridge;
-      const dotCol = memBound ? C.warn : col;
-      svg('circle', { cx: px, cy: py, r: 4.5, fill: '#060a12', stroke: dotCol, 'stroke-width': 2 }, layer);
-      const anchor = ai > 300 ? 'end' : 'start';
-      const dx = ai > 300 ? -8 : 8;
-      text(layer, { class: 'fig-note', x: px + dx, y: py + (op.dy > 0 ? 15 : -8), 'text-anchor': anchor, style: 'fill:#dbe3ef' },
-        t(...op.name));
+      svg('circle', { cx: px, cy: py, r: 4.5, fill: '#060a12', stroke: memBound ? C.warn : col, 'stroke-width': 2 }, layer);
+      if (memBound) {
+        text(layer, { class: 'fig-note', x: px + 10, y: py + 14, style: 'fill:#dbe3ef' }, t(...op.name));
+        continue;
+      }
+      const ly = py - 12 - 16 * above++;
+      svg('path', { d: `M${px} ${py - 6}V${ly + 3}`, stroke: '#ffffff40' }, layer);
+      text(layer, { class: 'fig-note', x: px + 4, y: ly, 'text-anchor': 'end', style: 'fill:#dbe3ef' }, t(...op.name));
     }
 
     caption(mode === 0
@@ -156,7 +160,7 @@ export function batchSweep(scene, caption) {
     const x0 = 180, w = 360;
     const rows = [
       { label: t('HBM load time', '显存搬运时间'), v: tMem, col: memBound ? C.warn : C.base },
-      { label: t('Tensor Core time', '矩阵计算时间'), v: tComp, col: memBound ? C.dim : C.good },
+      { label: t('Compute time', '矩阵计算时间'), v: tComp, col: memBound ? C.dim : C.good },
     ];
     rows.forEach((r, i) => {
       const y = 78 + i * 64;
@@ -178,7 +182,7 @@ export function batchSweep(scene, caption) {
     stat(430, t('TENSOR CORE UTIL', '算力利用率'), `${util < 1 ? util.toFixed(1) : Math.round(util)}%`, memBound ? C.warn : C.good);
 
     text(layer, { class: 'fig-note', x: 40, y: 318, style: `fill:${memBound ? C.warn : C.good}` }, memBound
-      ? t(`bottleneck: HBM bandwidth · ${B} tokens share one 33.6 MB weight read`, `瓶颈：HBM 带宽 · ${B} 个 token 共享同一份 33.6 MB 权重读取`)
+      ? t(`bottleneck: HBM bandwidth · ${B} token${B > 1 ? 's share' : ' shares'} one 33.6 MB weight read`, `瓶颈：HBM 带宽 · ${B} 个 token 共享同一份 33.6 MB 权重读取`)
       : t(`bottleneck: Tensor Core compute · weights are fully amortized`, `瓶颈：Tensor Core 算力 · 权重读取已完全摊薄`));
 
     caption(B === 1
@@ -258,7 +262,7 @@ export function coalescing(scene, caption) {
     text(layer, { class: 'fig-note', x: 506, y: 95 }, '… T31');
 
     // Bottom: sectors in HBM
-    text(layer, { class: 'fig-note', x: 40, y: 174 }, t('HBM 32-byte sectors fetched', '实际从 HBM 搬回来的 32 字节扇区'));
+    text(layer, { class: 'fig-note', x: 40, y: 252 }, t('HBM 32-byte sectors fetched', '实际从 HBM 搬回来的 32 字节扇区'));
 
     if (v === 0) {
       // 4 contiguous 32B sectors = 1 cache line (128 B) holding all 32 threads
@@ -270,8 +274,8 @@ export function coalescing(scene, caption) {
       }
       text(layer, { class: 'fig-note', x: 528, y: 213, 'text-anchor': 'middle', style: `fill:${C.good}` }, '… a[31]');
 
-      text(layer, { class: 'big-number', x: 40, y: 296, style: `fill:${C.good}` }, t('4 sectors (128 B) · 100% used', '4 个扇区（128 B）· 100% 有效'));
-      text(layer, { class: 'fig-note', x: 40, y: 324 }, t('128 bytes fetched for 128 bytes needed — full HBM bus efficiency', '需要 128 字节，搬回 128 字节 —— 显存总线零浪费'));
+      text(layer, { class: 'big-number', x: 40, y: 302, style: `fill:${C.good}` }, t('4 sectors (128 B) · 100% used', '4 个扇区（128 B）· 100% 有效'));
+      text(layer, { class: 'fig-note', x: 40, y: 330 }, t('128 bytes fetched for 128 bytes needed — full HBM bus efficiency', '需要 128 字节，搬回 128 字节 —— 显存总线零浪费'));
       caption(t('Adjacent threads hit adjacent addresses: 4 contiguous 32-byte sectors (1 cache line) serve the whole warp.', '相邻线程读相邻地址：4 个连续 32 字节扇区（1 条缓存行）喂饱整个 Warp。'));
     } else {
       // 8 representative 32B sectors shown (representing 32 sectors = 1,024 B)
@@ -284,8 +288,8 @@ export function coalescing(scene, caption) {
       }
       text(layer, { class: 'fig-note', x: 570, y: 213, style: `fill:${C.bad}` }, '×32');
 
-      text(layer, { class: 'big-number', x: 40, y: 296, style: `fill:${C.bad}` }, t('32 sectors (1,024 B) · 12.5% used', '32 个扇区（1,024 B）· 仅 12.5% 有效'));
-      text(layer, { class: 'fig-note', x: 40, y: 324 }, t('1,024 bytes hauled over HBM to keep 128 bytes — 87.5% discarded on arrival', '为了拿 128 字节，从 HBM 拉了 1,024 字节 —— 87.5% 落地即扔'));
+      text(layer, { class: 'big-number', x: 40, y: 302, style: `fill:${C.bad}` }, t('32 sectors (1,024 B) · 12.5% used', '32 个扇区（1,024 B）· 仅 12.5% 有效'));
+      text(layer, { class: 'fig-note', x: 40, y: 330 }, t('1,024 bytes hauled over HBM to keep 128 bytes — 87.5% discarded on arrival', '为了拿 128 字节，从 HBM 拉了 1,024 字节 —— 87.5% 落地即扔'));
       caption(t('Strided access scatters the warp across 32 separate 32-byte sectors, wasting 87.5% of the bus.', '跨步访问把一个 Warp 打散到 32 个独立扇区上，总线 87.5% 都在搬废料。'));
     }
   });
@@ -369,7 +373,8 @@ export function warpHide(scene, caption) {
       text(layer, { class: 'fig-note', x: x0 - 12, y: y + 15, 'text-anchor': 'end' }, label);
       svg('rect', { x: x0, y, width: w, height: 22, fill: C.track }, layer);
       for (const [s, len, kind] of segs) {
-        const sx = x0 + s * w, sw = len * w;
+        if (s >= 1) continue;
+        const sx = x0 + s * w, sw = Math.min(len, 1 - s) * w;
         if (kind === 'stall') {
           svg('rect', { x: sx, y, width: sw, height: 22, fill: 'none', stroke: C.bad, 'stroke-dasharray': '3 3' }, layer);
         } else {
@@ -389,14 +394,14 @@ export function warpHide(scene, caption) {
       drawLane(126, 'Warp 2', [[0.16, 0.05, 'load'], [0.21, 0.45, 'stall'], [0.66, 0.12, 'comp']]);
       drawLane(156, 'Warp 3', [[0.24, 0.05, 'load'], [0.29, 0.45, 'stall'], [0.74, 0.12, 'comp']]);
       drawLane(200, t('SM ALU', 'SM 算术单元'), [[0, 0.50, 'stall'], [0.50, 0.36, 'comp'], [0.86, 0.14, 'stall']]);
-      text(layer, { class: 'big-number', x: 40, y: 294, style: `fill:${C.warn}` }, t('~50% active · gaps remain', '约 50% 忙碌 · 仍有空泡'));
+      text(layer, { class: 'big-number', x: 40, y: 294, style: `fill:${C.warn}` }, t('~36% active · gaps remain', '约 36% 忙碌 · 仍有空泡'));
       caption(t('Four warps overlap part of the wait, but bubbles still expose the memory latency.', '四个 Warp 盖住了一部分等待，但算术单元依然有明显空泡。'));
     } else {
       for (let i = 0; i < 4; i++) {
         const s = i * 0.06;
         drawLane(66 + i * 28, `Warp ${i}`, [[s, 0.04, 'load'], [s + 0.04, 0.32, 'stall'], [s + 0.36, 0.12, 'comp'], [s + 0.48, 0.04, 'load'], [s + 0.52, 0.32, 'stall'], [s + 0.84, 0.12, 'comp']]);
       }
-      text(layer, { class: 'fig-note', x: x0, y: 184 }, t('… plus Warps 4–15 issuing during the gaps', '… 其余 Warp 4–15 在空档里无缝接力'));
+      text(layer, { class: 'fig-note', x: x0, y: 189 }, t('… plus Warps 4–15 issuing during the gaps', '… 其余 Warp 4–15 在空档里无缝接力'));
       drawLane(200, t('SM ALU', 'SM 算术单元'), [[0, 0.06, 'stall'], [0.06, 0.94, 'comp']]);
       text(layer, { class: 'big-number', x: 40, y: 294, style: `fill:${C.good}` }, t('~94% active · wait hidden', '约 94% 忙碌 · 延迟藏住'));
       caption(t('With enough warps resident, the scheduler always has ready instructions while others wait on HBM.', '驻留 Warp 足够多时，调度器永远有现成指令可发，500 周期延迟被彻底藏住。'));
@@ -482,8 +487,8 @@ export function pipeline(scene, caption) {
       // DMA lane 0: L0[0,1.0](A), L2[1.0,2.0](C), L3[2.0,3.0](A)
       // DMA lane 1: L1[0.2,1.8](B, 1.6u)
       // Compute:    stall[0,1.0], C0[1.0,2.0](A), C1[2.0,3.0](B), C2[3.0,4.0](C), C3[4.0,5.0](A)
-      text(layer, { class: 'fig-note', x: x0 - 12, y: 82, 'text-anchor': 'end', style: `fill:${C.warn}` }, t('Copy (in-flight 1)', '拷贝轨 1'));
-      text(layer, { class: 'fig-note', x: x0 - 12, y: 112, 'text-anchor': 'end', style: `fill:${C.bad}` }, t('Copy (in-flight 2)', '拷贝轨 2'));
+      text(layer, { class: 'fig-note', x: x0 - 12, y: 82, 'text-anchor': 'end', style: `fill:${C.warn}` }, t('Copy 1', '拷贝轨 1'));
+      text(layer, { class: 'fig-note', x: x0 - 12, y: 112, 'text-anchor': 'end', style: `fill:${C.bad}` }, t('Copy 2', '拷贝轨 2'));
       text(layer, { class: 'fig-note', x: x0 - 12, y: 166, 'text-anchor': 'end', style: `fill:${C.good}` }, t('Tensor Core', '矩阵计算'));
       svg('rect', { x: x0, y: 66, width: trackW, height: 24, fill: C.track }, layer);
       svg('rect', { x: x0, y: 96, width: trackW, height: 24, fill: C.track }, layer);
@@ -674,7 +679,7 @@ export function precision(scene, caption) {
     text(layer, { class: 'fig-label', x: 40, y: 36 },
       t('70B DENSE MODEL · 1 DECODE TOKEN WEIGHT TRAFFIC ON H100', '70B 稠密模型 · H100 单步解码权重搬运下限'));
 
-    const x0 = 156, w = 360, maxMs = 100;
+    const x0 = 156, w = 360, maxMs = 125;
     FMTS.forEach((f, i) => {
       const y = 76 + i * 50;
       const active = i === idx;
@@ -747,8 +752,8 @@ export function solCheck(scene, caption) {
       svg('rect', { x: x0, y, width: Math.max(4, w * (val / top)), height: 26, fill: col }, layer);
       text(layer, { class: 'fig-note', x: x0 + w * (val / top) + 10, y: y + 18, style: `fill:${col}` }, `${val} µs`);
     };
-    bar(78, t('Speed of Light', '理论下限 (SOL)'), c.sol, C.good);
-    bar(134, t('Example runtime', '示意耗时'), c.real, c.col);
+    bar(78, t('SOL floor', '理论下限 (SOL)'), c.sol, C.good);
+    bar(134, t('Example', '示意耗时'), c.real, c.col);
 
     svg('path', { d: 'M40 194H600', stroke: C.line }, layer);
     text(layer, { class: 'fig-note', x: 40, y: 224 }, t('THEORETICAL SPEED', '理论速度达成率'));
