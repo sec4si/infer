@@ -3,6 +3,12 @@ import { t, html } from './util.js';
 // Every published article, newest first. Each lives at /research/<slug>/.
 export const ARTICLES = [
   {
+    slug: 'kernels',
+    date: '2026-12-11',
+    title: ['An introduction to kernel optimization', '算子优化导论'],
+    summary: ['A GPU kernel has one job: keep arithmetic units fed from memory that is hundreds of times slower than they are. Five physical constraints set the speed of every operator in LLM inference—roofline, memory hierarchy, latency hiding, fusion, and hardware layout—worked through from first principles with numbers you can check by hand.', '一个 GPU 核只干一件事：从比计算单元慢上百倍的显存里，把数据稳稳送进算术单元。决定大模型推理里每一个算子快慢的五条物理约束——屋顶线、存储层次、延迟隐藏、算子融合与硬件排布——从第一性原理出发，算成手算就能核对的账。'],
+  },
+  {
     slug: 'replay',
     date: '2026-11-30',
     title: ['vLLM as a compiler: record its launches, then rewrite them', '把 vLLM 当编译器，再改它录下来的发射图'],

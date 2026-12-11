@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<script>let lang; try { lang = localStorage.getItem('lang') } catch {} if (lang ? lang === 'zh' : /^zh\b/i.test(navigator.language || '')) document.documentElement.lang = 'zh-CN'</script>
+<meta name="theme-color" content="#060a12"><meta name="description" content="A GPU kernel has one job: keep arithmetic units fed from memory that is hundreds of times slower than they are. Five physical constraints set the speed of every operator in LLM inference—roofline, memory hierarchy, latency hiding, fusion, and hardware layout."><link rel="canonical" href="https://infer.sec4.si/research/kernels/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/styles.css"><title>An introduction to kernel optimization — Infer</title>  <script defer src="/visit-metrics.js"></script>
+</head>
+<body><a class="skip" href="#main"><span lang="en">Skip to content</span><span lang="zh-CN">跳到正文</span></a>
+<header class="site-header"><a class="brand" href="https://sec4.si/" aria-label="sec4.si home"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 5v22h7M28 5v22h-7"/><path class="slash" d="m19 6-6 20"/></svg><span>sec4<span class="dot">.</span>si</span></a><span class="project-breadcrumb mono">/ infer</span><nav aria-label="Project navigation"><a href="https://benchmark.sec4.si/">Benchmark</a><a href="https://lens.sec4.si/">Lens</a><a href="https://infer.sec4.si/">Infer</a><a href="/#research" aria-current="page"><span lang="en">Research</span><span lang="zh-CN">研究</span></a><button class="lang-switch mono" type="button" aria-label="Switch language / 切换语言"><span class="en-mark">EN</span> / <span class="zh-mark">中</span></button><a class="repo-link" href="https://github.com/sec4si/infer">GitHub <svg class="arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></a></nav></header>
+
+<main id="main" class="article">
+<header class="article-head">
+  <a class="back mono" href="/#research">← <span lang="en">Research</span><span lang="zh-CN">研究</span></a>
+  <div class="eyebrow mono"><span class="cross" aria-hidden="true"></span> RESEARCH / 2026-12-11</div>
+  <h1><span lang="en">An introduction to kernel optimization</span><span lang="zh-CN">算子优化导论</span></h1>
+  <p class="dek"><span lang="en">A GPU kernel has one job: keep the arithmetic units fed from memory that is hundreds of times slower than they are. Five physical constraints set the speed of every operator in LLM inference—the roofline, the memory hierarchy, latency hiding, fusion, and hardware layout. This guide works through each from first principles, with numbers you can check by hand.</span><span lang="zh-CN">一个 GPU 核只干一件事：从比计算单元慢上百倍的显存里，把数据稳稳送进算术单元。决定大模型推理里每一个算子快慢的，来来去去只有五条物理约束：屋顶线、存储层次、延迟隐藏、算子融合，以及硬件与排布。这篇从第一性原理出发，把每条约束算成手算就能核对的账。</span></p>
+  <p class="byline mono">sec4si · ZacharyZcR</p>
+</header>
+
+<div class="prose">
+  <p><span lang="en">Write the textbook three-loop matrix multiply on a modern GPU and it runs at a small fraction of the chip’s advertised speed. Write the same mathematics with tiling, coalesced loads, software pipelining and matrix instructions, and it runs more than an order of magnitude faster—using the exact same number of multiplications and additions.</span><span lang="zh-CN">在现代 GPU 上按教科书写出三层循环的矩阵乘，跑出来的速度往往只有芯片标称算力的一小截。把完全相同的数学运算，加上分块、合并访存、软件流水和矩阵指令，速度能提升一个数量级以上——而乘法和加法的总次数，一次也没有少。</span></p>
+  <p><span lang="en">Our <a href="/research/hetero/">first article</a> looked at moving weights across the machine: disk, RAM, GPU memory. Our <a href="/research/replay/">third article</a> looked at a whole inference step as a launch graph of hundreds of kernels. This article steps inside a single launch. Every number below uses an NVIDIA H100 SXM5 as the concrete reference (989 TFLOP/s FP16, 1,979 TFLOP/s FP8, 3.35 TB/s HBM3),<sup><a href="#ref-2">2</a></sup> because concrete numbers keep hand-waving honest. Swap the chip for an Ascend 910B or an MI300X: the names change, and the five constraints do not.</span><span lang="zh-CN">我们的<a href="/research/hetero/">第一篇文章</a>看的是机器里的存储阶梯：硬盘、内存、显存；<a href="/research/replay/">第三篇文章</a>把一整步推理看成几百次发射组成的图。这一篇把镜头推进到单次发射里面。下文所有算术都以 NVIDIA H100 SXM5 为参照（FP16 989 TFLOP/s、FP8 1,979 TFLOP/s、HBM3 3.35 TB/s），<sup><a href="#ref-2">2</a></sup>因为落到具体数字，才不会沦为空谈。换成昇腾 910B 或 AMD MI300X，名词会变，这五条约束一条都不会变。</span></p>
+</div>
+
+<aside class="prose callout">
+  <h3><span lang="en">Five questions, five answers</span><span lang="zh-CN">五个问题，五个答案</span></h3>
+  <ol>
+    <li><span lang="en"><b>Why do most inference kernels leave the GPU almost idle?</b> On an H100, the Tensor Cores can do 295 FP16 operations for every byte read from HBM. Single-request decode does about 1 operation per byte, so the arithmetic units wait 99.6% of the time.</span><span lang="zh-CN"><b>为什么多数推理算子跑不满算力？</b>在 H100 上，每从 HBM 读 1 字节，Tensor Core 能做 295 次 FP16 运算。单请求解码每读 1 字节只做约 1 次运算，算力单元 99.6% 的时间都在干等数据。</span></li>
+    <li><span lang="en"><b>What does tiling actually save?</b> Not arithmetic—the flop count is unchanged. Cutting an N×N multiply into T×T tiles kept in on-chip SRAM cuts HBM reads by a factor of T.</span><span lang="zh-CN"><b>分块（Tiling）到底省了什么？</b>省的不是计算，浮点次数一次没少。把 N×N 矩阵乘切成 T×T 小块留在片上 SRAM 里复用，能把 HBM 读取量直接缩小 T 倍。</span></li>
+    <li><span lang="en"><b>How do you survive a 500-cycle memory wait?</b> You do not shorten it; you bury it. Keep enough warps resident to swap in while others wait, and use double buffering with async copies so loading the next tile overlaps with computing the current one.</span><span lang="zh-CN"><b>显存延迟几百个周期，怎么扛过去？</b>没法把延迟变短，只能把它埋起来：一边靠足够多的 Warp 轮流上台（Occupancy），一边用双缓冲和异步拷贝，让“搬下一块”和“算当前块”同时进行。</span></li>
+    <li><span lang="en"><b>Why can doing more math make a kernel faster?</b> When a kernel is bound by HBM bandwidth, extra arithmetic in registers is nearly free. Skipping one round trip of an intermediate tensor to HBM—the core of operator fusion and FlashAttention—often cuts runtime by half or more.</span><span lang="zh-CN"><b>为什么“多算一遍”反而能更快？</b>只要算子卡在显存带宽上，寄存器里多算几步几乎不要钱。省掉一次中间张量写回 HBM 再读出来的往返——这正是算子融合与 FlashAttention 的核心——常常能把耗时砍掉一半以上。</span></li>
+    <li><span lang="en"><b>When should you actually write a custom kernel?</b> Only after computing the hardware’s speed-of-light floor. If an operator already reaches 85% of theoretical speed, hand-writing CUDA will not move the needle; if it sits at 15% or wastes round trips between small ops, it will.</span><span lang="zh-CN"><b>什么时候才值得自己写核？</b>先算硬件的理论下限（Speed of Light）。如果算子已经达到理论速度的 85%，手写 CUDA 救不了它；如果只达到 15%，或者几个小算子之间来回写显存，才值得动手。</span></li>
+  </ol>
+</aside>
+
+<div class="prose"><h2><span lang="en">1. Count first: the roofline</span><span lang="zh-CN">一、先算账：屋顶线与两堵墙</span></h2>
+  <p><span lang="en">Before touching a single line of code, every kernel can be bounded by two numbers: how many floating-point operations it must do, and how many bytes it must move through HBM. Dividing the first by the second gives its <b>arithmetic intensity</b> (FLOP/Byte). Comparing that ratio against the chip’s own balance point—peak compute divided by peak memory bandwidth—tells you immediately which wall you are about to hit.<sup><a href="#ref-1">1</a></sup></span><span lang="zh-CN">动一行代码之前，任何算子都能先用两个数框出下限：它最少要做多少次浮点运算，最少要经过 HBM 搬多少字节。前者除以后者，叫<b>算术强度</b>（FLOP/Byte）。拿这个比值去跟芯片自身的平衡点（峰值算力 ÷ 峰值带宽）一比，立刻就知道你要撞的是哪堵墙。<sup><a href="#ref-1">1</a></sup></span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="1">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">1.1</span>
+        <h3><span lang="en">Two ceilings, one kink.</span><span lang="zh-CN">两堵墙，一个拐点。</span></h3>
+        <p><span lang="en">The roofline plots attainable performance against arithmetic intensity on a log-log grid. On the left, performance rises linearly with intensity because memory bandwidth is the ceiling: every byte moved buys at most that many operations. On the right, performance flattens against the chip’s compute peak.</span><span lang="zh-CN">屋顶线在对数坐标上画出“能跑到的算力”随算术强度的变化。左边是一条斜线，因为显存带宽封了顶：搬来 1 字节，最多就只够做这么多运算；右边拉平，顶到了芯片的算力天花板。</span></p>
+        <p><span lang="en">On an H100 running FP16, the kink—the <b>ridge point</b>—sits at 989 TFLOP/s ÷ 3.35 TB/s ≈ <b>295 FLOP/Byte</b>. Switch to FP8 and compute doubles while HBM stays put, pushing the ridge point out to <b>591 FLOP/Byte</b>. Anything to the left of that kink is memory-bound: speeding up its math buys zero time.</span><span lang="zh-CN">在 H100 上跑 FP16，拐点（<b>脊点，Ridge Point</b>）在 989 TFLOP/s ÷ 3.35 TB/s ≈ <b>295 FLOP/Byte</b>。换成 FP8，算力翻倍、显存带宽没变，拐点被推远到 <b>591 FLOP/Byte</b>。落在这个拐点左边的算子全都是带宽受限：把算术写得再花哨，也省不出一微秒。</span></p>
+        <p class="hint mono"><span lang="en">Switch precision to see the ridge point move.</span><span lang="zh-CN">切换精度，看拐点怎么右移。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">1.2</span>
+        <h3><span lang="en">Same matrix, two worlds.</span><span lang="zh-CN">同一个矩阵乘，两种命运。</span></h3>
+        <p><span lang="en">Take one FP16 linear layer of shape 4096 × 4096 (33.55 MB of weights) multiplying a batch of <em>B</em> tokens. Every token needs 33.55 million FLOPs, while the weights are read from HBM once for the whole batch.</span><span lang="zh-CN">拿一个具体的 FP16 线性层来算：权重形状 4096 × 4096（33.55 MB），乘以一批 <em>B</em> 个 token。每个 token 需要 3355 万次浮点运算，而权重整批只需从 HBM 读一次。</span></p>
+        <p><span lang="en">At <em>B</em> = 1 (single-request decode), intensity is 1.0 FLOP/Byte: reading weights takes 10.0 µs, computing takes 0.034 µs, and the Tensor Cores sit idle 99.6% of the time. Raise <em>B</em> to 128 and runtime barely budges (10.6 µs), because reading the same weights still dominates—throughput jumps 120× almost for free. Only past <em>B</em> ≈ 345 does compute finally overtake memory.</span><span lang="zh-CN">当 <em>B</em> = 1（单请求解码）时，算术强度只有 1.0 FLOP/Byte：读权重花 10.0 µs，算只要 0.034 µs，Tensor Core 99.6% 的时间在发呆。把 <em>B</em> 拉到 128，耗时几乎没动（10.6 µs），因为主要时间还是在读同一份权重——吞吐几乎白赚了 120 倍。直到 <em>B</em> ≈ 345 以后，计算才真正追上搬运。</span></p>
+        <p class="hint mono"><span lang="en">Step through batch sizes from decode to prefill.</span><span lang="zh-CN">逐档增大批大小，从解码走到预填充。</span></p>
+        <p class="takeaway"><span lang="en">Rule one of kernel optimization: never optimize flops on a memory-bound kernel, and never blame bandwidth once you have crossed the ridge.</span><span lang="zh-CN">算子优化第一条：卡在带宽上时别抠算力，过了拐点之后别怪带宽。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">MODEL: H100 SXM5 · ANALYTICAL FLOOR</span><span lang="zh-CN">模型：H100 SXM5 · 解析下限</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose"><h2><span lang="en">2. Move less: hierarchy, coalescing, and tiling</span><span lang="zh-CN">二、搬数据：存储层次、合并访存与分块</span></h2>
+  <p><span lang="en">Once you know data movement is the bill, the game becomes keeping data close to the arithmetic units and reusing every byte you pay to fetch. A GPU does not have “one memory”; it has four concentric tiers, where closer tiers hold far less data and answer much faster than the ones outside them.</span><span lang="zh-CN">一旦明白账单主要花在搬数据上，整场游戏的胜负就变成两件事：把数据留在离计算单元最近的地方，以及让花钱搬进来的每一个字节多干几遍活。GPU 里不是只有“一块显存”，而是四层同心仓库：越靠里的层级容量越小，但响应快得多。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="2">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">2.1</span>
+        <h3><span lang="en">Four tiers inside the chip.</span><span lang="zh-CN">芯片里的四级仓库。</span></h3>
+        <p><span lang="en">On an H100, each of the 132 streaming multiprocessors (SMs) holds 256 KB of registers (accessible in a single cycle) and up to 228 KB of shared memory / L1 SRAM (~25 cycles). Outside the SMs sit a 50 MB L2 cache (~200 cycles) and 80 GB of HBM3 (~500 cycles).</span><span lang="zh-CN">在 H100 上，132 个流多处理器（SM）各自带着 256 KB 寄存器（1 周期即取即用）和最多 228 KB 共享内存 / L1 SRAM（约 25 周期）。SM 外面是全片共享的 50 MB L2 缓存（约 200 周期），最外圈才是 80 GB 的 HBM3（约 500 周期）。</span></p>
+        <p><span lang="en">Other accelerators draw the same map with different labels: on Huawei Ascend, Vector and Cube cores feed from on-chip Unified Buffer and L0/L1 scratchpads backed by HBM. The rule is identical—whatever fits on-chip stays on-chip.</span><span lang="zh-CN">别的加速芯片画的也是同一张图，只是换了名字：在华为昇腾上，Cube 核与 Vector 核吃的是片上 L0/L1 和 Unified Buffer，后面接 HBM。铁律一模一样：能留在片上的，绝不落回 HBM。</span></p>
+        <p class="hint mono"><span lang="en">Switch between capacity and access latency.</span><span lang="zh-CN">切换容量与访问延迟。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">2.2</span>
+        <h3><span lang="en">Coalescing: take the whole crate.</span><span lang="zh-CN">合并访存：别搬一整箱只拿一颗。</span></h3>
+        <p><span lang="en">GPU threads execute in lockstep groups of 32 called <b>warps</b>. When a warp loads from HBM, the memory controller fetches in fixed 32-byte sectors (four sectors make a 128-byte cache line). If 32 threads read 32 consecutive FP32 values (stride 1), the hardware serves the whole warp in a single 128-byte transaction—100% of the transferred bytes are used.<sup><a href="#ref-4">4</a></sup></span><span lang="zh-CN">GPU 里的线程按 32 个一组同步执行，叫一个 <b>Warp</b>。Warp 去 HBM 读数时，内存控制器按固定的 32 字节扇区搬运（四个扇区组成一条 128 字节缓存行）。如果 32 个线程读的是相邻的 32 个 FP32（步长 stride = 1），硬件一次 128 字节事务就能喂饱整个 Warp，搬来的字节 100% 用上。<sup><a href="#ref-4">4</a></sup></span></p>
+        <p><span lang="en">If those same 32 threads instead stride across columns (say stride 32), each thread lands on a different 32-byte sector. The controller issues 32 separate sector transactions (1,024 bytes total) to deliver 128 useful bytes, discarding 87.5% of what it hauled across the bus. Swapping loop indices or transposing a tensor so the warp walks contiguously can multiply effective memory bandwidth several times over.</span><span lang="zh-CN">要是这 32 个线程按列跨步去读（比如 stride = 32），每个线程落到不同的 32 字节扇区上，控制器被迫发 32 次扇区事务（共搬回 1,024 字节），只为交付 128 字节有效数据，总线上拉回来的 87.5% 直接扔掉。仅仅是换个索引顺序、让 Warp 连续走内存，就能把有效显存带宽拉高好几倍。</span></p>
+        <p class="hint mono"><span lang="en">Compare contiguous and strided warp loads.</span><span lang="zh-CN">对比连续访存与跨步访存。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">2.3</span>
+        <h3><span lang="en">Tiling: same math, 128× fewer reads.</span><span lang="zh-CN">分块：算的没少，读的少了 128 倍。</span></h3>
+        <p><span lang="en">Multiply two 4096 × 4096 FP16 matrices, <em>C = A × B</em>. A naive kernel assigns one thread per output element, reading a full row of <em>A</em> and a full column of <em>B</em>: ignoring L1/L2 caches, that is 2 × 4096³ element loads, or <b>274.9 GB</b> of HBM reads for two 33.6 MB matrices. Every input number is requested 4,096 times.</span><span lang="zh-CN">算两个 4096 × 4096 的 FP16 矩阵相乘，<em>C = A × B</em>。朴素写法给每个输出元素配一个线程，读一整行 <em>A</em> 和一整列 <em>B</em>：不计 L1/L2 缓存时，总共要读 2 × 4096³ 个元素，也就是为了算两张各 33.6 MB 的矩阵，从 HBM 读了 <b>274.9 GB</b>——每个数被重复请求 4,096 遍。</span></p>
+        <p><span lang="en"><b>Tiling</b> breaks <em>C</em> into <em>T × T</em> blocks. Each thread block loads one <em>T × T</em> tile of <em>A</em> and one of <em>B</em> into on-chip SRAM, computes all <em>T</em> outer products from SRAM, and only then moves to the next tile along <em>K</em>. Every element loaded from HBM is now reused <em>T</em> times, cutting HBM traffic by exactly <em>T</em>. At <em>T</em> = 128, reads drop from 274.9 GB to <b>2.15 GB</b>—while fitting two tiles (64 KB, or 128 KB double-buffered) comfortably inside an SM’s 228 KB SRAM.</span><span lang="zh-CN"><b>分块（Tiling）</b>把 <em>C</em> 切成 <em>T × T</em> 的方块。每个线程块把 <em>A</em> 和 <em>B</em> 各一块 <em>T × T</em> 搬进片上 SRAM，在片上把这块的乘加全做完，再换沿着 <em>K</em> 方向的下一块。每个从 HBM 搬进来的数被复用 <em>T</em> 次，总读取量正好除以 <em>T</em>。取 <em>T</em> = 128，读取量从 274.9 GB 骤降到 <b>2.15 GB</b>，而两块小矩阵只占 64 KB（双缓冲 128 KB），正好装进单 SM 的 228 KB SRAM 里。</span></p>
+        <p class="hint mono"><span lang="en">Step through tile sizes and watch HBM reads collapse.</span><span lang="zh-CN">逐档加大块尺寸，看 HBM 读取量断崖式下降。</span></p>
+        <p class="takeaway"><span lang="en">Tiling is how a memory-bound loop turns into a compute-bound kernel: you trade a few kilobytes of on-chip SRAM for orders of magnitude less HBM traffic.</span><span lang="zh-CN">分块就是把“带宽受限的循环”变成“算力受限的核”的杠杆：拿片上几十 KB 的 SRAM，换掉 HBM 上百倍的冗余搬运。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">MODEL: H100 SM · 4096 × 4096 FP16 GEMM</span><span lang="zh-CN">模型：H100 SM · 4096 × 4096 FP16 GEMM</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<details class="tech"><summary class="mono"><span lang="en">TECHNICAL DETAILS: SHARED MEMORY BANK CONFLICTS AND SWIZZLING</span><span lang="zh-CN">技术细节：共享内存 Bank 冲突与 Swizzle</span></summary>
+  <p><span lang="en">On-chip shared memory is not a single wide port; it is split into 32 parallel <b>banks</b> striped every 4 bytes. If all 32 threads in a warp access 32 different banks, the load finishes in one cycle. If two or more threads hit different addresses in the <em>same</em> bank—common when reading a tile column-wise whose row stride is a multiple of 32—the accesses serialize, multiplying latency by up to 32×. Classic kernels pad each row by a few elements to break the alignment; modern Tensor Core kernels (CUTLASS / CuTe) apply a bit-level <b>XOR swizzle</b> to the SRAM address so both row-wise stores and column-wise matrix loads stay conflict-free without wasting a single byte of capacity.<sup><a href="#ref-6">6</a></sup></span><span lang="zh-CN">片上共享内存不是一根无限宽的口，而是每 4 字节轮转切成 32 个并行的 <b>Bank</b>。如果一个 Warp 的 32 个线程落到 32 个不同 Bank，1 周期就能全读出来；如果多个线程撞进同一个 Bank 的不同地址——比如按列读一个行宽正好是 32 倍数的分块——访问就会被迫排队串行，延迟最多放大 32 倍。老派写法是在每行末尾补几个空元素（Padding）错开对齐；现代 Tensor Core 核（如 CUTLASS / CuTe）则对 SRAM 地址做按位 <b>XOR Swizzle</b> 混淆，既不浪费一字节容量，又能让按行写和按列读都零冲突。<sup><a href="#ref-6">6</a></sup></span></p>
+</details>
+
+<div class="prose"><h2><span lang="en">3. Hide the wait: warps and pipelines</span><span lang="zh-CN">三、盖延迟：并行度、Occupancy 与软件流水</span></h2>
+  <p><span lang="en">Even with coalesced loads and optimal tiling, fetching a tile from HBM still takes roughly 500 clock cycles. A CPU spends huge silicon area on caches and out-of-order speculation to shrink that wait. A GPU takes the opposite bet: accept the 500-cycle latency, and make sure the execution units always have other ready work while the bytes are in flight.</span><span lang="zh-CN">就算合并访存和分块都做到了极致，从 HBM 搬一块数据回来依然要等大约 500 个时钟周期。CPU 的做法是砸大面积芯片做多级缓存和乱序执行来把等待缩短；GPU 押的是反方向：认下这 500 周期的延迟，只保证数据在路上的时候，算术单元手里永远有别的活可干。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="3">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">3.1</span>
+        <h3><span lang="en">Hide latency with other warps.</span><span lang="zh-CN">用别的 Warp 填满等待。</span></h3>
+        <p><span lang="en">An SM keeps dozens of warps resident at once, each with its own live registers, so switching between them costs zero cycles. When Warp 0 stalls waiting on HBM, the warp scheduler immediately issues an instruction from Warp 1, then Warp 2, and so on. By the time the round finishes, Warp 0’s data has arrived.</span><span lang="zh-CN">一个 SM 里同时住着几十个 Warp，每个 Warp 都有自己现成的寄存器，切过去零开销。Warp 0 发完访存卡住了，调度器下一拍立刻让 Warp 1 上，再让 Warp 2 上。等转完一圈回来，Warp 0 等的数据正好到了。</span></p>
+        <p><span lang="en">The fraction of hardware warp slots actually occupied is called <b>occupancy</b>. Its limit is usually registers or SRAM per block: if each thread grabs too many registers, fewer warps fit on the SM and stalls resurface. Yet higher occupancy is not a goal in itself—once you have enough independent instructions in flight (either from more warps or from instruction-level parallelism inside each warp), pushing occupancy higher can actually hurt by starving each thread of registers.<sup><a href="#ref-7">7</a></sup></span><span lang="zh-CN">硬件槽位被占满的比例叫 <b>Occupancy</b>。卡住它的通常是每个线程吃的寄存器和每个块吃的 SRAM：寄存器用太猛，SM 里住不下几个 Warp，空泡就又露出来了。但 Occupancy 并不是越高越好——只要在途的独立指令已经够把延迟盖住（靠更多 Warp，或者靠单 Warp 内的指令级并行），硬把 Occupancy 往高了凑反而会让每个线程寄存器捉襟见肘。<sup><a href="#ref-7">7</a></sup></span></p>
+        <p class="hint mono"><span lang="en">Add resident warps and watch the stall bubbles vanish.</span><span lang="zh-CN">增加驻留 Warp，看红色空泡怎么被吃掉。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">3.2</span>
+        <h3><span lang="en">Double buffering and software pipelining.</span><span lang="zh-CN">双缓冲与软件流水。</span></h3>
+        <p><span lang="en">Inside a tiled GEMM loop, a naive block runs in lockstep: load tile <em>k</em> from HBM to SRAM, synchronize, compute tile <em>k</em> on the Tensor Cores, synchronize, then load tile <em>k+1</em>. The copy engine and the math engine take turns sitting idle, so each iteration pays <em>T<sub>load</sub> + T<sub>compute</sub></em>.</span><span lang="zh-CN">在一个分块 GEMM 循环里，朴素写法是串行接力：从 HBM 搬第 <em>k</em> 块进 SRAM → 同步等待 → Tensor Core 算第 <em>k</em> 块 → 同步 → 再搬第 <em>k+1</em> 块。搬运引擎和计算引擎轮流发呆，每轮都要付 <em>T<sub>load</sub> + T<sub>compute</sub></em>。</span></p>
+        <p><span lang="en"><b>Software pipelining</b> allocates two (or more) rotating buffers in SRAM and uses asynchronous hardware copy instructions (<code>cp.async</code> on Ampere, or the Tensor Memory Accelerator TMA on Hopper). While the Tensor Cores chew through tile <em>k</em> in Buffer A, the copy engine streams tile <em>k+1</em> into Buffer B. In the steady state, iteration time collapses to <b>max(<em>T<sub>load</sub></em>, <em>T<sub>compute</sub></em>)</b>—nearly doubling speed when load and compute are balanced.</span><span lang="zh-CN"><b>软件流水（Software Pipelining）</b>在 SRAM 里开两份（或更多份）轮转缓冲区，再配上硬件异步拷贝指令（Ampere 的 <code>cp.async</code>，Hopper 的张量内存加速器 TMA）。Tensor Core 正在算缓冲区 A 里的第 <em>k</em> 块时，拷贝引擎同时把第 <em>k+1</em> 块灌进缓冲区 B。进入稳态后，每轮耗时缩成 <b>max(<em>T<sub>load</sub></em>, <em>T<sub>compute</sub></em>)</b>——搬和算相当时，速度直接接近翻倍。</span></p>
+        <p class="hint mono"><span lang="en">Compare serial execution with 2-stage and 3-stage pipelines.</span><span lang="zh-CN">对比串行执行、两级流水与三级流水。</span></p>
+        <p class="takeaway"><span lang="en">The copy engine and the math engine are separate hardware. If only one is busy at a time, you are leaving half the chip on the table.</span><span lang="zh-CN">搬运引擎和计算引擎是两套独立硬件。同一时刻只让其中一套忙着，等于白白闲置半块芯片。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">SCHEMATIC · SM EXECUTION TIMELINE</span><span lang="zh-CN">示意图 · SM 执行时间轴</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose"><h2><span lang="en">4. Fewer round trips: kernel fusion</span><span lang="zh-CN">四、少来回：算子融合</span></h2>
+  <p><span lang="en">Everything in chapters 2 and 3 made a single kernel better at talking to HBM. <b>Kernel fusion</b> asks a sharper question: why did that intermediate tensor go to HBM at all? In LLM inference, most non-GEMM layers—residual adds, norms, RoPE, activations, quantization—sit far to the left of the roofline. Launching them one by one turns HBM into a scratchpad for temporary results that are read once and immediately thrown away.</span><span lang="zh-CN">前两章讲的都是怎么让单个核更高效地跟 HBM 打交道。<b>算子融合（Kernel Fusion）</b>问的是更狠的问题：那个中间结果，凭什么要写回 HBM？大模型推理里，矩阵乘之外的大多数算子——残差相加、归一化、RoPE、激活函数、量化——全都落在屋顶线最左边。一个一个单独发射，等于把 HBM 当草稿纸，写进去、立刻读出来、用完就扔。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="4">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">4.1</span>
+        <h3><span lang="en">Elementwise chains: one trip instead of three.</span><span lang="zh-CN">逐元素链：一次往返代替三次。</span></h3>
+        <p><span lang="en">Consider a real Transformer boundary on a 16 MiB FP16 activation tensor (2048 × 4096): <code>Residual Add → RMSNorm → γ Scale</code>. Run as three separate kernels, <code>Add</code> reads <em>X</em> and <em>R</em> and writes the updated residual <em>R′</em> (48 MiB); <code>RMSNorm</code> reads <em>R′</em> and writes <em>H</em> (32 MiB); <code>Scale</code> reads <em>H</em> and writes <em>Y</em> (32 MiB). Total HBM traffic: <b>112 MiB</b> (seven full-tensor trips), plus three launch overheads.</span><span lang="zh-CN">看大模型里真实存在的层间衔接，作用在一张 16 MiB 的 FP16 激活张量（2048 × 4096）上：<code>残差相加 → RMSNorm → γ 缩放</code>。拆成三个独立核去跑：<code>Add</code> 读 <em>X</em>、<em>R</em> 并写回更新后的残差 <em>R′</em>（48 MiB）；<code>RMSNorm</code> 读 <em>R′</em> 写 <em>H</em>（32 MiB）；<code>Scale</code> 读 <em>H</em> 写 <em>Y</em>（32 MiB）。总 HBM 流量：<b>112 MiB</b>（七次整张张量搬运），外加三次发射开销。</span></p>
+        <p><span lang="en">Fuse all three into one kernel: load <em>X</em> and <em>R</em> from HBM once, keep the norm and scale in registers (with a tiny reduction in SRAM), and write back only what later layers actually need—the updated residual <em>R′</em> and the normalized output <em>Y</em>. Traffic drops from 112 MiB to <b>64 MiB</b> (four trips)—cutting HBM traffic by 43% for a ~1.75× speedup with zero change in math.</span><span lang="zh-CN">把三个融成一个核：从 HBM 读一次 <em>X</em> 和 <em>R</em>，归一化与缩放全留在寄存器里（归约在片上做完），最后只写回后面真正要用的两份输出——给下一层残差用的 <em>R′</em>，以及送进下一层投影的 <em>Y</em>。流量从 112 MiB 压到 <b>64 MiB</b>（四次搬运），流量省掉 43%、理论提速约 1.75 倍，数学结果一模一样。</span></p>
+        <p class="hint mono"><span lang="en">Toggle between three separate kernels and one fused kernel.</span><span lang="zh-CN">切换三个独立核与一个融合核。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">4.2</span>
+        <h3><span lang="en">FlashAttention: recompute to skip HBM.</span><span lang="zh-CN">FlashAttention：多算一遍，快上几倍。</span></h3>
+        <p><span lang="en">Fusion reaches its peak when it eliminates a massive intermediate tensor that should never have existed in HBM. Standard attention computes <em>S = QK<sup>T</sup></em>, writes it to HBM, reads it back to compute <em>P = softmax(S)</em>, writes <em>P</em> to HBM, and reads <em>P</em> again to multiply by <em>V</em>. At sequence length <em>N</em> = 8,192 with 32 heads in FP16, <em>Q, K, V, O</em> together are only <b>256 MiB</b>—while <em>S</em> and <em>P</em> are 4 GiB <em>each</em>, causing <b>16 GiB</b> of intermediate HBM traffic.</span><span lang="zh-CN">算子融合最漂亮的胜利，是直接干掉一张大到根本不该落进 HBM 的中间矩阵。标准 Attention 先算 <em>S = QK<sup>T</sup></em> 写回 HBM，再读出来做 Softmax 得到 <em>P</em> 写回 HBM，再读回来乘 <em>V</em>。当序列长度 <em>N</em> = 8,192、32 个头、FP16 时，输入输出 <em>Q, K, V, O</em> 四个加起来才 <b>256 MiB</b>；可中间矩阵 <em>S</em> 和 <em>P</em> 各自就要 4 GiB，来回读写吃掉 <b>16 GiB</b> 纯中间流量。</span></p>
+        <p><span lang="en"><b>FlashAttention</b> tiles <em>Q, K, V</em> into SRAM and uses <em>online softmax</em> to keep a running maximum and normalizer across tiles.<sup><a href="#ref-3">3</a></sup> Neither <em>S</em> nor <em>P</em> ever touches HBM. Because <em>K</em> and <em>V</em> are reread across <em>Q</em> tiles, total HBM traffic scales as <em>Θ(N²d² / M)</em> (where <em>M</em> is SRAM size) rather than disappearing completely—its exact byte count depends on tile sizes and L2 hits—but the entire 16 GiB round trip of <em>S</em> and <em>P</em> is gone, and activation memory drops from <em>O(N²)</em> to <em>O(N)</em>.</span><span lang="zh-CN"><b>FlashAttention</b> 把 <em>Q, K, V</em> 分块装进 SRAM，用 <em>Online Softmax</em> 边扫块边修正局部最大值和归一化分母。<sup><a href="#ref-3">3</a></sup>从头到尾，<em>S</em> 和 <em>P</em> 一个字节都没落到 HBM 里。因为 <em>K</em> 和 <em>V</em> 会按 <em>Q</em> 的分块被重复读取，总 HBM 流量复杂度为 <em>Θ(N²d² / M)</em>（<em>M</em> 为片上 SRAM 容量），具体字节数取决于分块大小和 L2 命中率；但 <em>S</em> 和 <em>P</em> 这 16 GiB 的往返被彻底消掉，显存占用也从 <em>O(N²)</em> 降到 <em>O(N)</em>。</span></p>
+        <p class="hint mono"><span lang="en">Compare HBM traffic at N = 8,192, 32 heads, FP16.</span><span lang="zh-CN">对比 N = 8,192、32 头、FP16 下的 HBM 流量。</span></p>
+        <p class="takeaway"><span lang="en">Arithmetic is cheap; HBM round trips are expensive. Whenever a fused kernel can trade extra on-chip math to avoid writing an intermediate tensor, take the trade.</span><span lang="zh-CN">计算很便宜，HBM 往返很贵。只要融合核能用片上多算几步，换掉一次中间张量落地，这笔买卖几乎稳赚不赔。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">MODEL: FP16 HBM TRAFFIC · FUSION</span><span lang="zh-CN">模型：FP16 HBM 流量 · 算子融合</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<details class="tech"><summary class="mono"><span lang="en">TECHNICAL DETAILS: HOW ONLINE SOFTMAX MERGES TWO TILES</span><span lang="zh-CN">技术细节：Online Softmax 怎么合并两块结果</span></summary>
+  <p><span lang="en">Ordinary softmax needs the global row maximum <em>m</em> before exponentiating, which seems to force two passes over the whole row. Online softmax maintains three running state variables per query row in registers: the maximum seen so far <em>m</em>, the running sum of exponentials <em>l</em>, and the unnormalized output accumulator <em>O</em>. When a new key/value block arrives with local max <em>m̃</em> and local sum <em>l̃</em>, the new max is <em>m<sub>new</sub> = max(m, m̃)</em>; you simply rescale the old <em>l</em> and <em>O</em> by <em>exp(m − m<sub>new</sub>)</em> and add the new block’s contribution scaled by <em>exp(m̃ − m<sub>new</sub>)</em>. At the end of the row, dividing <em>O</em> by <em>l</em> yields the exact softmax output—in one pass, with zero HBM storage for <em>S</em> or <em>P</em>.<sup><a href="#ref-3">3</a></sup></span><span lang="zh-CN">普通 Softmax 要先扫完整行拿到全局最大值 <em>m</em> 才能算指数，看上去非得扫两遍。Online Softmax 在寄存器里给每一行 Query 只留三个状态：目前见过的最大值 <em>m</em>、指数和 <em>l</em>、以及未归一化的输出累加器 <em>O</em>。新来一块 Key/Value，算出它的局部最大值 <em>m̃</em> 和局部和 <em>l̃</em>，取新最大值 <em>m<sub>new</sub> = max(m, m̃)</em>；把旧的 <em>l</em> 和 <em>O</em> 乘以 <em>exp(m − m<sub>new</sub>)</em> 修正一下，再加上新块乘以 <em>exp(m̃ − m<sub>new</sub>)</em> 的贡献。整行扫完最后拿 <em>O ÷ l</em>，得到的结果与标准 Softmax 数学上完全一致——一遍扫完，<em>S</em> 和 <em>P</em> 零落地。<sup><a href="#ref-3">3</a></sup></span></p>
+</details>
+
+<div class="prose"><h2><span lang="en">5. Fit the silicon: matrix units, layout, and precision</span><span lang="zh-CN">五、用对工具：矩阵单元、排布与低精度</span></h2>
+  <p><span lang="en">Even a perfectly tiled, pipelined, fused kernel will run slowly if it feeds the wrong functional unit or the wrong number format. Modern accelerators are no longer uniform arrays of scalar cores—most of their transistors belong to specialized matrix engines that demand specific shapes, layouts and precisions.</span><span lang="zh-CN">就算分块、流水、融合全做对了，如果喂错了计算单元、或者用了不对的数据格式，照样跑不快。现代加速芯片早就不是一排均匀的标量核心了——绝大部分晶体管都堆在专用矩阵引擎里，而它们对形状、内存排布和精度都有硬规矩。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="5">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">5.1</span>
+        <h3><span lang="en">Scalar cores vs. matrix units.</span><span lang="zh-CN">标量核与矩阵核。</span></h3>
+        <p><span lang="en">On an H100, the general-purpose FP32 CUDA Cores peak at <b>67 TFLOP/s</b>. The FP16 Tensor Cores peak at <b>989 TFLOP/s</b> (15× higher), and FP8 Tensor Cores reach <b>1,979 TFLOP/s</b> (30× higher).<sup><a href="#ref-2">2</a></sup> Falling off the Tensor Core path—because a dimension is unaligned, a data type mismatches, or an op cannot be expressed as a matrix multiply—drops your ceiling by an order of magnitude.</span><span lang="zh-CN">在 H100 上，通用 FP32 标量核（CUDA Core）峰值只有 <b>67 TFLOP/s</b>；FP16 Tensor Core 是 <b>989 TFLOP/s</b>（高 15 倍）；FP8 Tensor Core 更是 <b>1,979 TFLOP/s</b>（高 30 倍）。<sup><a href="#ref-2">2</a></sup>只要因为维度没对齐、数据类型不匹配或者写法不对，掉出了 Tensor Core 路径，天花板直接掉一个数量级。</span></p>
+        <p><span lang="en">Notice the catch: as matrix units get faster, the ridge point climbs right along with them (20 → 295 → 591 FLOP/Byte). Faster math makes feeding the chip harder, not easier—which is why memory layout, alignment (multiples of 16 bytes for vectorized loads and MMA fragments), and pipeline depth matter more with every new chip generation.</span><span lang="zh-CN">但反过来也有代价：矩阵单元越快，屋顶线的拐点就越往右推（20 → 295 → 591 FLOP/Byte）。算力越猛，喂饱芯片就越难——这也是为什么芯片每换一代，数据排布、16 字节对齐和流水深度就越发要命。</span></p>
+        <p class="hint mono"><span lang="en">Switch between peak compute and the resulting ridge point.</span><span lang="zh-CN">切换峰值算力与对应的算术强度拐点。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">5.2</span>
+        <h3><span lang="en">Precision and layout: haul half the weight.</span><span lang="zh-CN">低精度与排布：同一块芯片，搬一半的货。</span></h3>
+        <p><span lang="en">In memory-bound decode, shrinking weights is the most direct lever you have. Reading a 70B dense model once per token at 3.35 TB/s has a hard floor of <b>41.8 ms</b> in FP16 (140 GB), <b>20.9 ms</b> in FP8 (70 GB), and <b>10.8 ms</b> in INT4 with group-128 scales (36.1 GB).</span><span lang="zh-CN">在带宽受限的解码阶段，把权重压小是最直接的杠杆。按 3.35 TB/s 算，70B 稠密模型每生成一个 token 读一遍权重的理论下限：FP16（140 GB）是 <b>41.8 ms</b>，FP8（70 GB）是 <b>20.9 ms</b>，INT4 配 128 分组缩放因子（36.1 GB）只要 <b>10.8 ms</b>。</span></p>
+        <p><span lang="en">There is one strict condition: <b>dequantization must be fused into the GEMM kernel</b>, unpacking INT4 to FP16 right inside registers before feeding the Tensor Cores. If you instead run a separate dequantization kernel that writes 140 GB of FP16 back to HBM before multiplying, total traffic balloons to <b>316 GB</b> (94.4 ms)—more than twice the time of never quantizing at all. Production kernels also prepack weights offline into the exact swizzled fragment layout the Tensor Core expects, so zero cycles are spent transposing on the fly.</span><span lang="zh-CN">前提只有一条：<b>反量化必须融合进 GEMM 核里</b>，在寄存器里就地把 INT4 拆成 FP16 喂给 Tensor Core。如果先跑一个独立反量化核、把 140 GB 的 FP16 写回 HBM 再去乘，总搬运量会膨胀到 <b>316 GB</b>（94.4 ms）——耗时是不量化的两倍多。生产级核还会把权重离线预重排（Prepack）成 Tensor Core 期望的布局，运行时一拍转置都不花。</span></p>
+        <p class="hint mono"><span lang="en">Compare formats—and see what happens if dequantization is not fused.</span><span lang="zh-CN">对比不同精度，再看看反量化没融合的下场。</span></p>
+        <p class="takeaway"><span lang="en">Quantization saves bandwidth only when the smaller format stays smaller all the way into the registers.</span><span lang="zh-CN">只有当低精度格式一路保持到寄存器里才拆包，量化才真正省下带宽。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">MODEL: H100 SXM5 · 70B DECODE WEIGHT FLOOR</span><span lang="zh-CN">模型：H100 SXM5 · 70B 解码权重读取下限</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose">
+  <h2><span lang="en">6. Measure first, write kernels last</span><span lang="zh-CN">六、先算下限，最后才写核</span></h2>
+  <p><span lang="en">Knowing how kernels work is half the craft; knowing when <em>not</em> to write one is the other half. A disciplined optimization loop always runs in three steps:</span><span lang="zh-CN">懂核怎么跑只是一半手艺，懂什么时候<b>不该</b>手写核是另一半。靠谱的优化闭环永远只有三步：</span></p>
+  <ol>
+    <li><span lang="en"><b>Compute the speed-of-light (SOL) floor.</b> Count the minimum FLOPs and minimum HBM bytes, divide by hardware specs, and write down the unbeatable time in microseconds.</span><span lang="zh-CN"><b>先算理论下限（Speed of Light）。</b>数清最少要算多少 FLOPs、最少要搬多少 HBM 字节，除以硬件规格，把不可逾越的微秒数写在纸上。</span></li>
+    <li><span lang="en"><b>Profile the gap.</b> Measure the real kernel (with Nsight Compute, or across a full step with <a href="https://github.com/VirtualGPU/Ledger">Ledger</a>). At 85% of theoretical speed, the kernel is already near the physics limit; at 15%, something structural is broken. The four cases below are illustrative examples of how that check guides the next move.</span><span lang="zh-CN"><b>测出实测与下限的差距。</b>用 Nsight Compute 测单核，或用 <a href="https://github.com/VirtualGPU/Ledger">Ledger</a> 记整步的账。已经达到理论速度 85% 的核，物理极限就在眼前；只达到 15% 的，才是结构上有金矿。下面四个示意案例展示了如何按这份核对决定下一步动作。</span></li>
+    <li><span lang="en"><b>Climb the cost ladder.</b> Try existing library backends and layouts first (cuBLAS, CUTLASS, FlashInfer); then compiler fusion or a block-level DSL (<code>torch.compile</code>, Triton,<sup><a href="#ref-5">5</a></sup> TileLang); drop down to hand-written CUDA, PTX or Ascend C only for the few kernels that dominate end-to-end step time.</span><span lang="zh-CN"><b>按代价从低到高动手。</b>先调现成库和后端（cuBLAS、CUTLASS、FlashInfer）；再上编译器融合或块级 DSL（<code>torch.compile</code>、Triton、<sup><a href="#ref-5">5</a></sup>TileLang）；只有那些真正吃掉端到端大头时间的少数核，才值得手写 CUDA、PTX 或 Ascend C。</span></li>
+  </ol>
+</div>
+
+<div class="inline-figure">
+  <div class="stage inline">
+    <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">ILLUSTRATIVE · EXAMPLE RUNTIME VS. SPEED OF LIGHT</span><span lang="zh-CN">示意案例 · 示意耗时 vs 理论下限</span></div>
+    <div class="stage-scenes"></div>
+  </div>
+</div>
+
+<div class="prose">
+  <h3><span lang="en">A quick field guide</span><span lang="zh-CN">一张速查表</span></h3>
+  <table>
+    <thead>
+      <tr>
+        <th><span lang="en">Symptom</span><span lang="zh-CN">现象</span></th>
+        <th><span lang="en">Likely cause</span><span lang="zh-CN">常见根因</span></th>
+        <th><span lang="en">First fix to reach for</span><span lang="zh-CN">首选手段</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><span lang="en">High HBM %, tiny Tensor Core %</span><span lang="zh-CN">带宽打满，算力极低</span></td>
+        <td><span lang="en">Left of the roofline ridge (e.g. small-batch decode)</span><span lang="zh-CN">落在屋顶线拐点左侧（如小批解码）</span></td>
+        <td><span lang="en">Increase batching, quantize weights with fused dequant, or fuse adjacent memory ops</span><span lang="zh-CN">增大组批、权重量化+融合反量化，或融合相邻访存算子</span></td>
+      </tr>
+      <tr>
+        <td><span lang="en">Low HBM % and low compute %</span><span lang="zh-CN">带宽和算力双低</span></td>
+        <td><span lang="en">Uncoalesced loads, low occupancy, or launch overhead</span><span lang="zh-CN">非合并访存、Occupancy 过低，或小核发射开销占大头</span></td>
+        <td><span lang="en">Fix stride/layout, trim register pressure, capture CUDA Graph / fuse small kernels</span><span lang="zh-CN">修正步长与排布、降寄存器占用、捕获图或融合小核</span></td>
+      </tr>
+      <tr>
+        <td><span lang="en">GEMM stalls between tiles</span><span lang="zh-CN">分块 GEMM 出现明显空泡</span></td>
+        <td><span lang="en">Serial load-then-compute loop</span><span lang="zh-CN">搬运与计算串行执行</span></td>
+        <td><span lang="en">Double/multi-stage buffering with <code>cp.async</code> or TMA</span><span lang="zh-CN">双缓冲/多级流水配异步拷贝（<code>cp.async</code> / TMA）</span></td>
+      </tr>
+      <tr>
+        <td><span lang="en">SRAM stall / replay spikes</span><span lang="zh-CN">共享内存重放/停顿飙升</span></td>
+        <td><span lang="en">Shared memory bank conflicts</span><span lang="zh-CN">Shared Memory Bank 冲突</span></td>
+        <td><span lang="en">Row padding or XOR swizzle on SRAM addresses</span><span lang="zh-CN">行填充（Padding）或地址 XOR Swizzle</span></td>
+      </tr>
+      <tr>
+        <td><span lang="en">Long-context attention OOM or slow</span><span lang="zh-CN">长上下文注意力爆显存或极慢</span></td>
+        <td><span lang="en"><em>N × N</em> score matrix materialized in HBM</span><span lang="zh-CN"><em>N × N</em> 中间得分矩阵落到了 HBM</span></td>
+        <td><span lang="en">Tiled online softmax (FlashAttention / FlashDecoding)</span><span lang="zh-CN">分块 + Online Softmax（FlashAttention / FlashDecoding）</span></td>
+      </tr>
+      <tr>
+        <td><span lang="en">Same kernel slower after another op</span><span lang="zh-CN">同一个核跟在别的核后变慢</span></td>
+        <td><span lang="en">L2 cache eviction, clock throttling, or extra memory traffic left by the previous op</span><span lang="zh-CN">前序核把 L2 缓存挤冷、芯片降频，或留下了额外访存压力</span></td>
+        <td><span lang="en">Look outside the kernel: defer writes, adjust scheduling, or rewrite the launch graph</span><span lang="zh-CN">跳出单核看整图：推迟写入、调整调度或重写发射图</span></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p><span lang="en">That last row is where this guide connects back to the rest of the series. A kernel can reach 95% of theoretical speed and still be pure waste if the launch graph should never have called it, if its output is never read, or if the model is stalled on PCIe stairs two tiers away. Kernel optimization always starts with the physics inside one launch—and always ends by checking the ledger of the whole step.</span><span lang="zh-CN">最后一行，正是这篇导论和本系列其余文章接上的地方。一个核哪怕达到理论速度的 95%，只要发射图根本不该调它、它的写入压根没人读，或者数据卡在两层之外的 PCIe 楼梯上，它依然是纯浪费。算子优化永远从单次发射里的物理约束出发——也永远要放回一整步的账本里检验。</span></p>
+</div>
+
+<section class="references">
+  <h2><span lang="en">REFERENCES</span><span lang="zh-CN">参考文献</span></h2>
+  <ol>
+    <li id="ref-1">Williams, Waterman, Patterson. <a href="https://dl.acm.org/doi/10.1145/1498765.1498785">“Roofline: An Insightful Visual Performance Model for Multicore Architectures”</a>, Communications of the ACM (2009).</li>
+    <li id="ref-2">NVIDIA. <a href="https://resources.nvidia.com/en-us-tensor-core/nvidia-tensor-core-gpu-datasheet">H100 Tensor Core GPU Architecture Whitepaper &amp; Datasheet</a> (2022). Dense peak figures: 989.4 TFLOP/s FP16/BF16, 1,978.9 TFLOP/s FP8, 66.9 TFLOP/s FP32, 3.35 TB/s HBM3, 132 SMs, 228 KB shared memory per SM, 50 MB L2.</li>
+    <li id="ref-3">Dao et al. <a href="https://arxiv.org/abs/2205.14135">“FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness”</a> (NeurIPS 2022); Dao, <a href="https://arxiv.org/abs/2307.08691">FlashAttention-2</a> (2023); Shah et al., <a href="https://arxiv.org/abs/2407.08608">FlashAttention-3</a> (2024).</li>
+    <li id="ref-4">NVIDIA. <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">CUDA C++ Programming Guide</a> &amp; <a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">Best Practices Guide</a> (memory coalescing, shared memory banks, asynchronous barriers).</li>
+    <li id="ref-5">Tillet, Kung, Cox. <a href="https://www.eecs.harvard.edu/~htk/publication/2019-mapl-tillet-kung-cox.pdf">“Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations”</a> (MAPL 2019).</li>
+    <li id="ref-6">NVIDIA. <a href="https://github.com/NVIDIA/cutlass">CUTLASS &amp; CuTe</a> (tiled GEMM, software pipelining, XOR swizzled layouts for Tensor Cores).</li>
+    <li id="ref-7">Volkov. <a href="https://www.nvidia.com/content/gtc-2010/pdfs/2238_gtc2010.pdf">“Better Performance at Lower Occupancy”</a>, GTC 2010 (instruction-level parallelism vs. thread-level occupancy).</li>
+  </ol>
+</section>
+</main>
+
+<footer class="mono"><a class="footer-brand" href="https://sec4.si/">SEC4.SI / SECURITY FOR SI</a><span class="research-labels">LLM / INFERENCE / AGENT</span><div class="footer-links"><a href="https://metric.sec4.si/privacy" rel="noreferrer">访问数据说明</a><a href="https://benchmark.sec4.si/">Benchmark ↗</a><a href="https://lens.sec4.si/">Lens ↗</a><span>© 2026 SEC4SI</span></div><a class="site-address" href="https://infer.sec4.si/">infer.sec4.si</a></footer>
+<script type="module" src="./article.js"></script></body></html>
