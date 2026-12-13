@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<script>let lang; try { lang = localStorage.getItem('lang') } catch {} if (lang ? lang === 'zh' : /^zh\b/i.test(navigator.language || '')) document.documentElement.lang = 'zh-CN'</script>
+<meta name="theme-color" content="#060a12"><meta name="description" content="Quantization shrinks how numbers are stored; distillation trains a smaller model by learning from a larger teacher. What distillation is, why soft probabilities and reasoning traces work so well, why it matters for inference economics, and where its limits lie."><link rel="canonical" href="https://infer.sec4.si/research/distill/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/styles.css"><title>Model distillation: what it is, how it works, and why it matters — Infer</title>  <script defer src="/visit-metrics.js"></script>
+</head>
+<body><a class="skip" href="#main"><span lang="en">Skip to content</span><span lang="zh-CN">跳到正文</span></a>
+<header class="site-header"><a class="brand" href="https://sec4.si/" aria-label="sec4.si home"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 5v22h7M28 5v22h-7"/><path class="slash" d="m19 6-6 20"/></svg><span>sec4<span class="dot">.</span>si</span></a><span class="project-breadcrumb mono">/ infer</span><nav aria-label="Project navigation"><a href="https://benchmark.sec4.si/">Benchmark</a><a href="https://lens.sec4.si/">Lens</a><a href="https://infer.sec4.si/">Infer</a><a href="/#research" aria-current="page"><span lang="en">Research</span><span lang="zh-CN">研究</span></a><button class="lang-switch mono" type="button" aria-label="Switch language / 切换语言"><span class="en-mark">EN</span> / <span class="zh-mark">中</span></button><a class="repo-link" href="https://github.com/sec4si/infer">GitHub <svg class="arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></a></nav></header>
+
+<main id="main" class="article">
+<header class="article-head">
+  <a class="back mono" href="/#research">← <span lang="en">Research</span><span lang="zh-CN">研究</span></a>
+  <div class="eyebrow mono"><span class="cross" aria-hidden="true"></span> RESEARCH / 2026-12-13</div>
+  <h1><span lang="en">Model distillation: what it is, how it works, and why it matters</span><span lang="zh-CN">模型蒸馏：定义、原理与意义</span></h1>
+  <p class="dek"><span lang="en">Quantization shrinks how numbers are stored; distillation trains a smaller model by learning from a larger teacher. Why a teacher’s soft probabilities carry far more signal than ground-truth labels alone, how distillation evolved from logit matching to reasoning traces, why it is one of the highest-leverage tools in inference, and where its hard limits lie.</span><span lang="zh-CN">量化压的是数字的存储位数，蒸馏则是用大模型当老师，重新教出一个小得多的学生模型。为什么老师给出的软概率比标准答案本身含金量高得多，蒸馏怎样从对齐概率分布演化到迁移思维链，为什么它在推理时代是最划算的杠杆之一，以及它的硬边界在哪里。</span></p>
+  <p class="byline mono">sec4si · ZacharyZcR</p>
+</header>
+
+<div class="prose">
+  <p><span lang="en">Our <a href="/research/hetero/">first article</a> looked at spreading a giant model across disk, RAM and GPU memory. Our <a href="/research/kernels/">fourth article</a> looked inside a single GPU launch to squeeze every byte out of HBM. Both accept the model’s size as given. <b>Model distillation</b> asks an earlier question: can you put most of a large model’s ability into a much smaller model, and cut the inference bill at its source?</span><span lang="zh-CN">我们的<a href="/research/hetero/">第一篇文章</a>讲怎么把装不下的大模型分住进硬盘、内存和显存，<a href="/research/kernels/">第四篇文章</a>把镜头推进单次发射里榨干每字节带宽。这两条路都默认模型尺寸不变。<b>模型蒸馏（Knowledge Distillation）</b>问的是更上游的问题：能不能直接把大模型的大部分本事装进一个小得多的模型里，从源头把推理账单砍掉？</span></p>
+  <p><span lang="en">The surprise is that a small model trained to imitate a large model often beats the exact same small model trained on the exact same dataset from ground-truth labels alone.<sup><a href="#ref-1">1</a></sup> That single fact powers everything from on-device assistants to modern reasoning models and speculative decoding.</span><span lang="zh-CN">令人意外的是：拿同一个小模型、在同一份数据上，让它去模仿大模型，往往比只看标准答案从头学更强。<sup><a href="#ref-1">1</a></sup>这一条事实，撑起了从端侧小模型到当代推理模型、再到投机采样的整套生态。</span></p>
+</div>
+
+<aside class="prose callout">
+  <h3><span lang="en">Four questions, four answers</span><span lang="zh-CN">四个问题，四个答案</span></h3>
+  <ol>
+    <li><span lang="en"><b>How is distillation different from quantization or pruning?</b> Quantization and pruning edit the same model (fewer bits per weight or fewer connections). Distillation picks a smaller architecture and trains it using the larger model’s behavior as supervision.</span><span lang="zh-CN"><b>蒸馏和量化、剪枝有什么区别？</b>量化和剪枝是在同一个模型上动刀（减存储位数或删连接）；蒸馏换了一个更小的模型结构，把大模型的行为当监督信号重新训练，本质是跨结构的知识迁移。</span></li>
+    <li><span lang="en"><b>Why does imitating a teacher beat learning from ground truth alone?</b> A ground-truth label is one-hot: 1 on the right token and 0 on a hundred thousand others. A teacher’s soft distribution reveals which wrong answers are close and by how much, giving far richer gradients per token.</span><span lang="zh-CN"><b>为什么“抄老师的作业”比“只看标准答案”更强？</b>标准答案（one-hot）只告诉学生哪个词是对的，其余十万个词全是 0；老师的软概率把“哪些错答案接近正确、接近多少”全亮了出来，每个 token 给学生的梯度信息量远大于单个标签。</span></li>
+    <li><span lang="en"><b>What separates white-box from black-box distillation?</b> White-box distillation sees the teacher’s full next-token probability distribution (logits) or hidden states at every step. Black-box distillation sees only the final text or chain-of-thought traces sampled from an API.</span><span lang="zh-CN"><b>白盒蒸馏和黑盒蒸馏差在哪？</b>白盒看得到老师每一步对整个词表的完整概率分布（logits）或中间层；黑盒只拿得到老师生成的最终文本或思维链轨迹，门槛低得多，但丢掉了未选中候选词的概率信息。</span></li>
+    <li><span lang="en"><b>Why does distillation matter so much for inference—and where does it stop?</b> Because decode cost scales directly with active weight bytes: shrinking 70B to 7B cuts weight traffic 10×, and even when you keep the teacher, a distilled draft accelerates speculative decoding. Its limits are just as real: a student rarely beats its teacher on its own, inherits the teacher’s blind spots, and degrades under repeated self-distillation.</span><span lang="zh-CN"><b>蒸馏在推理时代的意义和边界是什么？</b>解码耗时直接跟活跃权重字节数挂钩：70B 蒸成 7B，权重搬运少 10 倍；就算不换掉老师，蒸馏出来的小草稿也能让投机采样大幅提速。但边界同样硬：纯蒸馏很难越过老师的天花板、会原样继承老师的幻觉，反复多代自蒸馏还会退化。</span></li>
+  </ol>
+</aside>
+
+<div class="prose"><h2><span lang="en">1. Definition: teaching a smaller student, not zipping a file</span><span lang="zh-CN">一、定义：不是压缩文件，是重教一个学生</span></h2>
+  <p><span lang="en">In everyday speech, distillation is often lumped together with quantization and pruning under “model compression”. That phrasing hides the most important fact about it: distillation does not compress a checkpoint file—it runs a training loop where a large, already-trained <b>teacher</b> produces targets for a smaller <b>student</b>.</span><span lang="zh-CN">平时大家常把蒸馏、量化、剪枝统称为“模型压缩”。这个叫法掩盖了最关键的事实：蒸馏并不是把权重文件打包压小，而是跑一轮真正的训练——让已经训好的大<b>老师</b>产出监督目标，去教一个小<b>学生</b>。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="1">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">1.1</span>
+        <h3><span lang="en">Three ways to shrink a model.</span><span lang="zh-CN">把模型变小的三条路。</span></h3>
+        <p><span lang="en"><b>Quantization</b> keeps every layer and parameter intact, storing each number in fewer bits (for example FP16 down to FP8 or INT4). <b>Pruning</b> deletes low-importance weights, heads or layers inside the existing graph. Both are bound to the original architecture.</span><span lang="zh-CN"><b>量化</b>保留每一层和每一个参数，只是把每个数存得更省位（比如 FP16 压到 FP8 或 INT4）。<b>剪枝</b>是在原有计算图里删掉不重要的权重、注意力头或层。这两者都绑死在原模型的骨架上。</span></p>
+        <p><span lang="en"><b>Distillation</b> breaks free of the teacher’s skeleton. You can pick a student with a tenth of the parameters—or even a different architecture family—train it to match the teacher, and <em>still</em> quantize the finished student afterward. The two levers multiply rather than compete.</span><span lang="zh-CN"><b>蒸馏</b>彻底摆脱了老师的骨架。你可以挑一个参数量只有十分之一、甚至完全不同架构家族的学生，让它学会老师的本事，训完之后<b>还能再叠加量化</b>。这两根杠杆是相乘关系，不是二选一。</span></p>
+        <p class="hint mono"><span lang="en">Compare quantization, pruning, and distillation.</span><span lang="zh-CN">对比量化、剪枝与蒸馏。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">1.2</span>
+        <h3><span lang="en">White-box vs. black-box: what the student sees.</span><span lang="zh-CN">白盒与黑盒：学生到底看得到什么。</span></h3>
+        <p><span lang="en">Distillation methods split cleanly by how much of the teacher is exposed during training. In <b>white-box distillation</b>, you run the teacher locally and hand the student its full probability vector over the vocabulary (logits)—and sometimes intermediate hidden states or attention maps—at every token position.</span><span lang="zh-CN">按训练时能看到老师多少内部信息，蒸馏清楚地分成两类。<b>白盒蒸馏</b>需要本地跑老师，把老师在每个 token 位置上对整个词表的完整概率向量（logits）——有时还包括中间隐状态或注意力图——直接交给学生去对齐。</span></p>
+        <p><span lang="en">In <b>black-box distillation</b>, the teacher’s weights are locked behind an API or simply too expensive to run online during training. You prompt the teacher offline, collect its generated answers or step-by-step reasoning traces, and fine-tune the student on those synthetic sequences. It is far simpler to run, at the cost of seeing only the one token sampled at each step instead of the whole distribution behind it.</span><span lang="zh-CN"><b>黑盒蒸馏</b>里，老师权重关在 API 后面，或者训练时在线跑太贵。你提前向老师发提示词，收集它生成的回答或完整思维链轨迹，再拿这些合成序列去微调学生。这样做工程门槛极低，代价是每一步只看得到被采出来的那一个词，看不到背后的整个概率分布。</span></p>
+        <p class="hint mono"><span lang="en">Switch between ground-truth SFT, white-box, and black-box supervision.</span><span lang="zh-CN">切换标准答案微调、白盒蒸馏与黑盒蒸馏的监督信号。</span></p>
+        <p class="takeaway"><span lang="en">Distillation is defined by the teacher’s supervision signal, not by a fixed recipe: white-box transfers distributions, black-box transfers trajectories.</span><span lang="zh-CN">决定蒸馏形态的不是固定配方，而是老师给出的监督信号：白盒传的是分布，黑盒传的是轨迹。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">SCHEMATIC · TAXONOMY OF DISTILLATION</span><span lang="zh-CN">示意图 · 蒸馏的分类与信号流</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose"><h2><span lang="en">2. Mechanism: dark knowledge, temperature, and KL direction</span><span lang="zh-CN">二、原理：暗知识、温度与散度方向</span></h2>
+  <p><span lang="en">Why does a teacher’s prediction teach a student more than the ground-truth answer itself? Because a model trained on trillions of tokens does not merely memorize which token came next—it learns a geometry of how every concept relates to every other concept. Most of that geometry lives in the small probabilities assigned to the <em>wrong</em> answers.</span><span lang="zh-CN">为什么老师给出的预测，能比标准答案本身教给学生更多东西？因为一个在万亿 token 上训出来的模型，记住的不只是“下一个词是什么”，而是一整张概念之间远近关系的几何地图。这张地图的大部分信息，恰恰藏在它给<b>错误选项</b>分配的那些微小概率里。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="2">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">2.1</span>
+        <h3><span lang="en">Dark knowledge and temperature.</span><span lang="zh-CN">暗知识与温度 T。</span></h3>
+        <p><span lang="en">In Hinton, Vinyals and Dean’s classic formulation,<sup><a href="#ref-1">1</a></sup> a hard label says only “the token is <code>cat</code> (1.0), everything else is 0”. A trained teacher’s probabilities say “<code>cat</code> (77.6%), <code>fox</code> (12.8%), <code>dog</code> (6.4%), <code>wolf</code> (3.2%), <code>truck</code> (0.07%)”. Those relative odds among non-winning tokens—what Hinton called <b>dark knowledge</b>—tell the student that a cat looks a lot more like a fox than a truck, constraining the student’s decision boundary far more tightly per example.</span><span lang="zh-CN">按 Hinton 等人 2015 年的经典表述，<sup><a href="#ref-1">1</a></sup>硬标签只说“答案是 <code>cat</code>（1.0），其余全是 0”。而训好的老师会给出“<code>cat</code>（77.6%）、<code>fox</code>（12.8%）、<code>dog</code>（6.4%）、<code>wolf</code>（3.2%）、<code>truck</code>（0.07%）”。这些没赢的候选词之间的相对比例——Hinton 称之为<b>暗知识（Dark Knowledge）</b>——直接告诉学生：猫跟狐狸很像、跟卡车八竿子打不着，单条样本给决策边界的约束力高得多。</span></p>
+        <p><span lang="en">There is a practical snag: at normal softmax temperature <em>T</em> = 1, a confident teacher crushes runner-up probabilities close to zero, leaving almost no gradient for them. Dividing logits by a <b>temperature <em>T</em> &gt; 1</b> softens the peak and lifts the tail into view so the student can actually learn from those secondary relationships. Because softening shrinks gradient magnitudes by <em>1/T²</em>, the distillation loss is multiplied by <em>T²</em> to keep its scale intact.</span><span lang="zh-CN">工程上有个坎：在常规温度 <em>T</em> = 1 下，自信的老师会把次优选项的概率压到接近 0，反向传播几乎没有梯度。把 logits 先除以一个<b>温度 <em>T</em> &gt; 1</b> 再做 Softmax，就能把尖峰压缓、把尾部抬出来，让学生真正学到次优选项之间的相对关系。由于升温会把梯度幅度缩小 <em>1/T²</em>，蒸馏损失项通常会乘回 <em>T²</em> 保持量级平衡。</span></p>
+        <p class="hint mono"><span lang="en">Raise the temperature T and watch runner-up probabilities emerge.</span><span lang="zh-CN">调高温度 T，看次优候选词的信息怎么浮出来。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">2.2</span>
+        <h3><span lang="en">Forward KL vs. Reverse KL.</span><span lang="zh-CN">Forward KL 与 Reverse KL。</span></h3>
+        <p><span lang="en">To align the student distribution <em>Q</em> to the teacher distribution <em>P</em>, classic distillation minimizes <b>Forward KL</b>, <em>D<sub>KL</sub>(P ‖ Q)</em>. Forward KL heavily penalizes the student whenever <em>P</em> puts probability somewhere and <em>Q</em> puts near zero. It is <b>mode-covering</b>: if the teacher has two valid ways to continue a sentence and a small student lacks capacity to model both, the student stretches itself across the low-probability valley between them—producing bland or nonsensical text.</span><span lang="zh-CN">要把学生分布 <em>Q</em> 对齐到老师分布 <em>P</em>，经典做法是最小化 <b>Forward KL</b>，即 <em>D<sub>KL</sub>(P ‖ Q)</em>。只要老师在某处给了概率、学生却给接近 0，Forward KL 就会施以极大惩罚。它是<b>覆盖所有峰（mode-covering）</b>的：如果老师对同一句话有两种截然不同的合理接法，而小模型容量不够同时装下两个峰，它会被迫把概率摊平在两峰之间的低谷里——生成出平庸甚至不合逻辑的词。</span></p>
+        <p><span lang="en">For generative language models with 100k+ vocabularies, <b>Reverse KL</b>, <em>D<sub>KL</sub>(Q ‖ P)</em>, flips the incentive.<sup><a href="#ref-2">2</a></sup> It penalizes the student only where <em>Q</em> puts mass that the teacher rejects. It is <b>mode-seeking</b>: a capacity-limited student commits cleanly to one of the teacher’s high-probability peaks instead of smearing across the gap. Generation stays sharp and faithful, at the price of slightly lower output diversity.</span><span lang="zh-CN">在词表十万以上的生成式大模型里，<b>Reverse KL</b>，即 <em>D<sub>KL</sub>(Q ‖ P)</em>，把激励反了过来。<sup><a href="#ref-2">2</a></sup>它只惩罚“学生给了高概率、老师却觉得荒谬”的区域，属于<b>盯紧主峰（mode-seeking）</b>：容量不够的小模型宁可放弃一部分次要接法，也要把概率稳稳钉在老师最确信的峰上。这样生成更锐利、少胡说，代价只是多样性略降。</span></p>
+        <p class="hint mono"><span lang="en">Compare how a limited student fits a bimodal teacher under both divergences.</span><span lang="zh-CN">对比容量受限的学生在两种散度下怎么拟合双峰老师。</span></p>
+        <p class="takeaway"><span lang="en">Temperature controls how much of the teacher’s tail you expose; KL direction controls whether a smaller student blurs across modes or locks onto one.</span><span lang="zh-CN">温度决定把老师的尾部亮出来多少；KL 方向决定容量有限的学生是把多峰“摊糊”，还是干脆“钉死主峰”。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">ILLUSTRATIVE MODEL · SOFTMAX &amp; KL DIVERGENCE</span><span lang="zh-CN">示意模型 · SOFTMAX 温度与 KL 散度</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<details class="tech"><summary class="mono"><span lang="en">TECHNICAL DETAILS: THE DISTILLATION OBJECTIVE AND HIGH-T LIMIT</span><span lang="zh-CN">技术细节：蒸馏损失函数与高温极限</span></summary>
+  <p><span lang="en">With teacher logits <em>z<sub>T</sub></em>, student logits <em>z<sub>S</sub></em>, ground-truth label <em>y</em>, and softmax <em>σ</em>, classic logit distillation minimizes <em>L = α · T² · D<sub>KL</sub>(σ(z<sub>T</sub>/T) ‖ σ(z<sub>S</sub>/T)) + (1 − α) · L<sub>CE</sub>(y, σ(z<sub>S</sub>))</em>. Hinton et al. showed that as <em>T</em> grows much larger than the logit magnitudes and logits are zero-meaned per token, the gradient of <em>T² · D<sub>KL</sub></em> reduces to <em>(z<sub>S</sub> − z<sub>T</sub>) / V</em>—meaning high-temperature KL distillation becomes equivalent to directly matching the teacher’s logits under mean squared error.<sup><a href="#ref-1">1</a></sup> In large-vocabulary LLMs, storing full float16 teacher logits over 100k+ tokens is prohibitive, so production white-box pipelines either run the teacher online or keep only the top-<em>k</em> logits plus a tail bucket.</span><span lang="zh-CN">记老师 logits 为 <em>z<sub>T</sub></em>、学生 logits 为 <em>z<sub>S</sub></em>、真实标签为 <em>y</em>、softmax 为 <em>σ</em>，经典 logits 蒸馏的损失函数为 <em>L = α · T² · D<sub>KL</sub>(σ(z<sub>T</sub>/T) ‖ σ(z<sub>S</sub>/T)) + (1 − α) · L<sub>CE</sub>(y, σ(z<sub>S</sub>))</em>。Hinton 等人证明，当 <em>T</em> 远大于 logits 幅度且逐 token 去均值后，<em>T² · D<sub>KL</sub></em> 的梯度趋近于 <em>(z<sub>S</sub> − z<sub>T</sub>) / V</em>——也就是说，高温极限下的 KL 蒸馏等价于直接用均方误差（MSE）对齐老师和学生的 logits。<sup><a href="#ref-1">1</a></sup>在十万词表以上的大模型里，离线存完整 FP16 logits 磁盘装不下，因此生产级白盒蒸馏要么在线跑老师，要么只保留 top-<em>k</em> logits 加一个尾部桶。</span></p>
+</details>
+
+<div class="prose"><h2><span lang="en">3. Distillation in the LLM era: from logits to reasoning</span><span lang="zh-CN">三、大模型时代的蒸馏：从“抄分布”到“抄思路”</span></h2>
+  <p><span lang="en">Classic distillation was built for single-step image classification. Autoregressive language models generate hundreds or thousands of tokens in sequence, where every prediction feeds into the next. That shift forced two major evolutions: fixing <b>exposure bias</b> with on-policy feedback, and distilling entire <b>reasoning trajectories</b> rather than single-token distributions.</span><span lang="zh-CN">经典蒸馏诞生于单步图像分类。自回归语言模型一次要连续生成几百甚至几千个 token，每一步的输出都会变成下一步的输入。这一变化催生了两次关键演化：用 <b>On-policy 反馈</b>治暴露偏差，以及从对齐单个词的分布，扩展到直接蒸馏整条<b>思维链推理轨迹</b>。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="3">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">3.1</span>
+        <h3><span lang="en">On-policy distillation: fix exposure bias.</span><span lang="zh-CN">On-policy 蒸馏：别只在静态题库上批改。</span></h3>
+        <p><span lang="en">Standard (<b>off-policy</b>) distillation trains the student on a fixed text corpus: at every step, the prefix comes from the dataset, never from the student itself. At serving time, once the student makes one slightly awkward token choice, it enters a context prefix it never saw during training, and errors compound.</span><span lang="zh-CN">传统（<b>Off-policy</b>）蒸馏只在固定语料上对齐老师的下一个词分布：训练时每一步的前缀都是“完美前缀”，从来不是学生自己写的。到了真正推理，学生只要在第 10 个词稍微写偏了一点，后面的上下文在训练集里就没见过，误差一路滚雪球（暴露偏差，Exposure Bias）。</span></p>
+        <p><span lang="en"><b>On-policy distillation</b> (such as Generalized Knowledge Distillation, GKD<sup><a href="#ref-3">3</a></sup>) flips the loop: let the student generate its own rollout first, then ask the teacher to score and provide token-level distributions along the <em>student’s own prefixes</em>. Instead of handing out a static answer key, the teacher watches the student work and corrects mistakes right where the student actually drifts.</span><span lang="zh-CN"><b>On-policy 蒸馏</b>（如 GKD<sup><a href="#ref-3">3</a></sup>）把流程反过来：先让学生自己把回答生成出来，再让老师沿着<b>学生自己走出来的每一步前缀</b>打分、给分布。相当于老师不再发一本静态标准答案，而是站在旁边看学生做题，在哪一步写偏，当场在哪一步纠偏。</span></p>
+        <p class="hint mono"><span lang="en">Compare off-policy static prefixes with on-policy student rollouts.</span><span lang="zh-CN">对比静态前缀（Off-policy）与学生自生成纠偏（On-policy）。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">3.2</span>
+        <h3><span lang="en">Pretraining logits vs. reasoning traces.</span><span lang="zh-CN">预训练白盒蒸馏与推理链黑盒蒸馏。</span></h3>
+        <p><span lang="en">Modern frontier labs now use distillation at two very different stages. During <b>pretraining</b>, Google’s Gemma 2 (2B and 9B) trained with white-box next-token logit distillation from a much larger teacher instead of standard next-token cross-entropy—letting compact models absorb far more tokens without saturating and outperforming same-sized models trained from scratch.<sup><a href="#ref-4">4</a></sup></span><span lang="zh-CN">如今前沿团队会在两个截然不同的阶段用蒸馏。在<b>预训练阶段</b>，Google 的 Gemma 2（2B 和 9B）用更大的老师模型做逐 token 的白盒 logits 蒸馏，取代普通的 next-token 交叉熵——让小模型在吃下海量语料时依然持续涨点，显著超过同尺寸从零预训练的模型。<sup><a href="#ref-4">4</a></sup></span></p>
+        <p><span lang="en">During <b>post-training for reasoning</b>, black-box trace distillation proved even more striking. In the DeepSeek-R1 technical report,<sup><a href="#ref-5">5</a></sup> fine-tuning Qwen2.5-32B on about 800,000 samples curated with the 671B DeepSeek-R1 pipeline (roughly 600,000 of them reasoning traces) reached <b>72.6%</b> on AIME 2024 and <b>57.2%</b> on LiveCodeBench—beating large-scale pure reinforcement learning run directly on the exact same 32B base model (<b>47.0%</b> and <b>40.2%</b>) by a wide margin. Discovering long-horizon verification and backtracking from scratch via RL is hard for a smaller model; copying working reasoning patterns discovered by a giant teacher is vastly more sample-efficient.</span><span lang="zh-CN">在<b>推理后训练阶段</b>，黑盒思维链蒸馏的效果更惊人。DeepSeek-R1 技术报告<sup><a href="#ref-5">5</a></sup>给出了一组直接对照：用 671B DeepSeek-R1 流程整理出的约 80 万条样本（其中约 60 万条是推理轨迹）去微调 Qwen2.5-32B，在 AIME 2024 上拿到 <b>72.6%</b>、LiveCodeBench 拿到 <b>57.2%</b>；而在同一个 32B 基座上直接跑大规模纯强化学习（RL），只拿到 <b>47.0%</b> 和 <b>40.2%</b>。让小模型靠 RL 从零摸索出长链拆解与自我验证，探索代价太高；把大模型已经踩出来的思考路径直接蒸进去，又便宜又有效。</span></p>
+        <p class="hint mono"><span lang="en">Compare pure RL vs. R1 trace distillation on the same 32B base model.</span><span lang="zh-CN">对比同一 32B 基座上纯 RL 与 R1 轨迹蒸馏的公开成绩。</span></p>
+        <p class="takeaway"><span lang="en">Large models are great explorers; small models are great executors. Distillation is the bridge that turns expensive exploration into cheap execution.</span><span lang="zh-CN">大模型擅长探路，小模型擅长跑量。蒸馏就是把“昂贵的探索”转成“便宜的执行”的那座桥。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">SCHEMATIC · DATA: DEEPSEEK-R1 TABLE 6</span><span lang="zh-CN">示意图 · 数据：DEEPSEEK-R1 论文表 6</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose"><h2><span lang="en">4. Why it matters: the inference economics of distillation</span><span lang="zh-CN">四、意义：为什么在推理时代，蒸馏是最划算的杠杆</span></h2>
+  <p><span lang="en">Training a frontier model happens once; serving it happens billions of times. As our <a href="/research/kernels/">kernel optimization guide</a> showed, single-request decode is bounded by HBM bandwidth: every generated token must stream the model’s active weights through memory. That physics turns parameter count directly into latency, VRAM, and dollar cost.</span><span lang="zh-CN">前沿模型只训一次，推理服务却要跑几十亿次。就像<a href="/research/kernels/">算子优化导论</a>里算过的那样，单请求解码卡死在显存带宽上：每吐出一个 token，都得把活跃权重完整从 HBM 搬一遍。这条物理规律，把参数量直接换算成了延迟、显存门槛和每百万 token 的真金白银。</span></p>
+</div>
+
+<section class="scrolly-block" data-chapter="4">
+  <div class="scrolly">
+    <div class="steps">
+      <article class="step">
+        <span class="step-no mono">4.1</span>
+        <h3><span lang="en">Cutting the inference bill by an order of magnitude.</span><span lang="zh-CN">把推理账单砍掉一个数量级。</span></h3>
+        <p><span lang="en">Do the arithmetic on an H100 SXM5 (3.35 TB/s HBM3, 80 GB VRAM) in FP16. Streaming a <b>70B</b> dense teacher (140 GB) through one GPU’s bandwidth costs <b>41.8 ms</b> per token—and 140 GB does not even fit on a single 80 GB GPU, so serving it takes at least two cards with tensor parallelism and all-reduce communication on every layer.</span><span lang="zh-CN">在 H100 SXM5（3.35 TB/s HBM3、80 GB 显存）上按 FP16 算一笔硬账：按单卡带宽读一遍 <b>70B</b> 稠密老师模型（140 GB），每个 token 要 <b>41.8 ms</b>——而且一张 80 GB 卡根本装不下，至少要两张卡做张量并行，每层还得付集合通信开销。</span></p>
+        <p><span lang="en">Distill that task into a <b>7B</b> student (14 GB): the weight-read floor drops 10× to <b>4.2 ms</b> per token, leaving over 60 GB of headroom on one GPU for large batches and long KV caches. Shrink further to a <b>1.5B</b> edge model (3 GB in FP16, ~0.8 GB in INT4), and the model moves off data-center GPUs onto laptops and phones entirely.</span><span lang="zh-CN">把这项能力蒸进一个 <b>7B</b> 学生模型（14 GB）：单步读权重下限直接降 10 倍到 <b>4.2 ms</b>，单张 H100 还能空出 60 多 GB 给大批量和长 KV 缓存。再往下蒸到 <b>1.5B</b> 端侧模型（FP16 仅 3 GB，INT4 约 0.8 GB），干脆彻底离开数据中心，直接装进笔记本和手机里跑。</span></p>
+        <p class="hint mono"><span lang="en">Switch between FP16 decode floor and weight memory footprint.</span><span lang="zh-CN">切换单步解码下限与权重显存占用。</span></p>
+      </article>
+      <article class="step">
+        <span class="step-no mono">4.2</span>
+        <h3><span lang="en">Faster without replacing the teacher: speculative decoding.</span><span lang="zh-CN">不换掉老师也能提速：投机采样。</span></h3>
+        <p><span lang="en">What if your application cannot afford <em>any</em> quality drop and requires outputs mathematically identical to the large teacher? Distillation still pays off through <b>speculative decoding</b>.<sup><a href="#ref-6">6</a></sup> A tiny draft model guesses <em>γ</em> tokens ahead cheaply, and the large teacher verifies all <em>γ</em> guesses in a single parallel forward pass—accepting each draft token with probability min(1, <em>p</em>/<em>q</em>) and resampling from the residual distribution at the first rejection, so the final distribution is provably unchanged.</span><span lang="zh-CN">要是业务一点质量损失都接受不了，必须保证输出分布和老师模型数学上完全等价呢？蒸馏依然有大用，靠的是<b>投机采样（Speculative Decoding）</b>。<sup><a href="#ref-6">6</a></sup>一个小草稿模型先廉价猜出后面 <em>γ</em> 个 token，大老师一次前向并行验证这 <em>γ</em> 个草稿——每个草稿词按 min(1, <em>p</em>/<em>q</em>) 的概率接受，第一个被拒的位置从残差分布重采，数学上保证最终输出分布和单独跑老师完全一致。</span></p>
+        <p><span lang="en">Speedup hinges on one number: the draft’s average <b>acceptance rate <em>α</em></b>. With <em>γ</em> = 4 draft steps, expected tokens produced per teacher verification pass is <em>(1 − α<sup>5</sup>) / (1 − α)</em>. Taking illustrative values, an off-the-shelf small model with <em>α</em> = 0.4 yields only <b>1.65 tokens/step</b>; a draft distilled to mirror the teacher’s logits at <em>α</em> = 0.9 yields <b>4.10 tokens/step</b>. Drafting itself is not free, so the wall-clock speedup is somewhat lower, but better alignment translates directly into it.</span><span lang="zh-CN">提速多少几乎全看一个数：草稿的平均<b>接受率 <em>α</em></b>。在每轮草拟 <em>γ</em> = 4 步时，每次老师验证的期望产出 token 数是 <em>(1 − α<sup>5</sup>) / (1 − α)</em>。取两个示意值：随便找个小模型（<em>α</em> = 0.4）每步只出 <b>1.65 个 token</b>；专门向老师分布蒸馏对齐的草稿（<em>α</em> = 0.9），每步能出 <b>4.10 个 token</b>。草拟本身也要花时间，实际提速会打些折扣，但分布越像，大老师就跑得越快。</span></p>
+        <p class="hint mono"><span lang="en">Step through acceptance rates α at γ = 4 draft tokens.</span><span lang="zh-CN">逐档提高接受率 α（γ = 4），看每步产出怎么涨。</span></p>
+        <p class="takeaway"><span lang="en">Distillation amortizes frontier training across inference: either replace the giant model with a fast student, or pair them so the student drafts for the giant.</span><span lang="zh-CN">蒸馏把前沿训练的昂贵成本摊薄到推理上：要么直接拿快学生替换大老师，要么让两者搭档，由学生给老师打草稿。</span></p>
+      </article>
+    </div>
+    <div class="stage">
+      <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">MODEL: H100 FP16 FLOOR · SPECULATIVE DECODING (γ = 4)</span><span lang="zh-CN">模型：H100 FP16 下限 · 投机采样解析公式（γ = 4）</span></div>
+      <div class="stage-scenes"></div>
+    </div>
+  </div>
+</section>
+
+<div class="prose">
+  <h2><span lang="en">5. Limits and risks: what distillation cannot buy</span><span lang="zh-CN">五、边界与代价：蒸馏不是免费的午餐</span></h2>
+  <p><span lang="en">Distillation looks almost magical until you push it past its four hard boundaries:</span><span lang="zh-CN">蒸馏看上去像白捡的便宜，直到你撞上这四条硬边界：</span></p>
+  <ol>
+    <li><span lang="en"><b>The teacher’s ceiling.</b> Pure imitation cannot reliably surpass the teacher’s own competence. To push a distilled student beyond its teacher, you need a signal outside the teacher—such as reinforcement learning against verifiable code tests or math checkers.</span><span lang="zh-CN"><b>老师的天花板。</b>纯模仿很难稳定超过老师自己的上限。想让蒸馏出来的学生青出于蓝，必须引入老师之外的反馈——比如接上可验证的代码单测或数学判题器再跑一轮 RL。</span></li>
+    <li><span lang="en"><b>The capacity gap.</b> When the teacher is orders of magnitude larger than the student, its fine-grained probability landscape can be too complex for the student to fit, sometimes making a huge teacher <em>worse</em> than a mid-sized one. Bridging the gap often requires an intermediate <b>teacher assistant</b> or staged distillation.<sup><a href="#ref-7">7</a></sup></span><span lang="zh-CN"><b>容量鸿沟（Capacity Gap）。</b>老师比学生大太多时，老师精细的概率曲面超出了小模型的表达能力，硬去拟合反而可能不如中等尺寸的老师。跨度太大时，往往要先蒸一个中间尺寸的<b>助教模型（Teacher Assistant）</b>接力。<sup><a href="#ref-7">7</a></sup></span></li>
+    <li><span lang="en"><b>Inherited flaws and model collapse.</b> A student copies not only the teacher’s strengths, but also its hallucinations, biases, and stylistic tics. Worse, if synthetic outputs from distilled models are recursively fed into the next generation of training without fresh human data, rare tail knowledge evaporates generation by generation—a failure mode documented as <b>model collapse</b>.<sup><a href="#ref-8">8</a></sup></span><span lang="zh-CN"><b>错误继承与模型坍缩。</b>学生学走的不只是老师的本事，还有老师的幻觉、偏见和口癖。更麻烦的是，如果不引入新鲜真实数据、拿蒸馏产出的合成数据反复喂给下一代模型，长尾知识会逐代蒸发，多样性不断枯竭——也就是已被证实的<b>模型坍缩（Model Collapse）</b>。<sup><a href="#ref-8">8</a></sup></span></li>
+    <li><span lang="en"><b>Moat erosion and model security.</b> Because black-box distillation needs only API completions, a competitor can extract much of a frontier model’s domain skill at a tiny fraction of its training cost. That asymmetry has made distillation a central topic in AI security—driving research into output watermarking, reasoning-trace redaction, logit perturbation, and extraction detection.</span><span lang="zh-CN"><b>护城河侵蚀与模型安全。</b>因为黑盒蒸馏只需要 API 输出，竞争对手可以花极小一笔调用费，抽走前沿模型相当一部分领域能力。这种不对称性让蒸馏成了 AI 安全的核心议题之一，直接催生了输出水印、隐藏思维链、采样扰动和反蒸馏提取检测等防御手段。</span></li>
+  </ol>
+</div>
+
+<div class="inline-figure">
+  <div class="stage inline">
+    <div class="stage-meta mono"><span class="stage-fig"></span><span lang="en">GUIDE · CHOOSING THE RIGHT DISTILLATION STRATEGY</span><span lang="zh-CN">选型指南 · 什么场景该怎么蒸</span></div>
+    <div class="stage-scenes"></div>
+  </div>
+</div>
+
+<div class="prose">
+  <h3><span lang="en">Four supervision recipes at a glance</span><span lang="zh-CN">四种监督方式速查</span></h3>
+  <table>
+    <thead>
+      <tr>
+        <th><span lang="en">Method</span><span lang="zh-CN">方法</span></th>
+        <th><span lang="en">Needs teacher weights?</span><span lang="zh-CN">需要老师权重？</span></th>
+        <th><span lang="en">Signal per token</span><span lang="zh-CN">每步信号量</span></th>
+        <th><span lang="en">Best fit</span><span lang="zh-CN">典型用途</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><span lang="en">Ground-truth SFT</span><span lang="zh-CN">标准答案微调</span></td>
+        <td><span lang="en">No</span><span lang="zh-CN">不需要</span></td>
+        <td><span lang="en">1-hot token (no tail)</span><span lang="zh-CN">单点 1-hot（无尾部信息）</span></td>
+        <td><span lang="en">Baseline when curated human data exists</span><span lang="zh-CN">有高质量人工标注时的基线</span></td>
+      </tr>
+      <tr>
+        <td><span lang="en">White-box logits</span><span lang="zh-CN">白盒 Logits 蒸馏</span></td>
+        <td><span lang="en">Yes (local / top-k)</span><span lang="zh-CN">需要（本地或 top-k）</span></td>
+        <td><span lang="en">Full vocabulary distribution</span><span lang="zh-CN">全词表软概率分布</span></td>
+        <td><span lang="en">Pretraining compact families (Gemma 2), speculative drafts</span><span lang="zh-CN">预训练小模型家族（Gemma 2）、投机采样草稿</span></td>
+      </tr>
+      <tr>
+        <td><span lang="en">Black-box traces</span><span lang="zh-CN">黑盒轨迹 / CoT 蒸馏</span></td>
+        <td><span lang="en">No (API outputs only)</span><span lang="zh-CN">不需要（仅需生成文本）</span></td>
+        <td><span lang="en">Sampled reasoning sequence</span><span lang="zh-CN">采样出的完整推理序列</span></td>
+        <td><span lang="en">Transferring reasoning chains (DeepSeek-R1 distill)</span><span lang="zh-CN">迁移长链推理模式（如 DeepSeek-R1 蒸馏）</span></td>
+      </tr>
+      <tr>
+        <td><span lang="en">On-policy (GKD)</span><span lang="zh-CN">On-policy 蒸馏</span></td>
+        <td><span lang="en">Yes (online scoring)</span><span lang="zh-CN">需要（在线打分）</span></td>
+        <td><span lang="en">Logits on student’s own prefixes</span><span lang="zh-CN">学生自生成前缀上的实时分布</span></td>
+        <td><span lang="en">Fixing exposure bias in open-ended generation</span><span lang="zh-CN">开放式生成纠偏、消除暴露偏差</span></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p><span lang="en">Across this series, every optimization attacks the same bottleneck from a different layer: <a href="/research/hetero/">storage placement</a> moves weights across tiers, <a href="/research/kernels/">kernel optimization</a> keeps the chip fed within one launch, and <a href="/research/replay/">launch-graph rewriting</a> removes wasted work across a step. Distillation sits above all three—changing the model itself so there are far fewer bytes to move and far fewer flops to run in the first place.</span><span lang="zh-CN">回头看整个系列，每一篇都在不同层级上攻同一个瓶颈：<a href="/research/hetero/">异构推理</a>调配各层存储，<a href="/research/kernels/">算子优化</a>在单次发射里榨干带宽与算力，<a href="/research/replay/">发射图重写</a>砍掉整步里的冗余发射。蒸馏站在三者之上——直接改模型本身，让一开始要搬的字节和要做的运算就少得多。</span></p>
+</div>
+
+<section class="references">
+  <h2><span lang="en">REFERENCES</span><span lang="zh-CN">参考文献</span></h2>
+  <ol>
+    <li id="ref-1">Hinton, Vinyals, Dean. <a href="https://arxiv.org/abs/1503.02531">“Distilling the Knowledge in a Neural Network”</a> (2015).</li>
+    <li id="ref-2">Gu, Dong, Wei, Huang. <a href="https://arxiv.org/abs/2306.08543">“MiniLLM: Knowledge Distillation of Large Language Models”</a> (ICLR 2024).</li>
+    <li id="ref-3">Agarwal et al. <a href="https://arxiv.org/abs/2306.13649">“On-Policy Distillation of Language Models: Learning from Self-Generated Mistakes”</a> (GKD, ICLR 2024).</li>
+    <li id="ref-4">Gemma Team, Google DeepMind. <a href="https://arxiv.org/abs/2408.00118">“Gemma 2: Improving Open Language Models at a Practical Size”</a> (2024).</li>
+    <li id="ref-5">DeepSeek-AI. <a href="https://arxiv.org/abs/2501.12948">“DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning”</a> (2025), Table 6 (Qwen2.5-32B pure RL vs. R1 distillation).</li>
+    <li id="ref-6">Leviathan, Kalman, Matias. <a href="https://arxiv.org/abs/2211.17192">“Fast Inference from Transformers via Speculative Decoding”</a> (ICML 2023).</li>
+    <li id="ref-7">Mirzadeh et al. <a href="https://arxiv.org/abs/1902.03393">“Improved Knowledge Distillation via Teacher Assistant”</a> (AAAI 2020).</li>
+    <li id="ref-8">Shumailov et al. <a href="https://www.nature.com/articles/s41586-024-07566-y">“AI models collapse when trained on recursively generated data”</a>, Nature (2024).</li>
+  </ol>
+</section>
+</main>
+
+<footer class="mono"><a class="footer-brand" href="https://sec4.si/">SEC4.SI / SECURITY FOR SI</a><span class="research-labels">LLM / INFERENCE / AGENT</span><div class="footer-links"><a href="https://metric.sec4.si/privacy" rel="noreferrer">访问数据说明</a><a href="https://benchmark.sec4.si/">Benchmark ↗</a><a href="https://lens.sec4.si/">Lens ↗</a><span>© 2026 SEC4SI</span></div><a class="site-address" href="https://infer.sec4.si/">infer.sec4.si</a></footer>
+<script type="module" src="./article.js"></script></body></html>

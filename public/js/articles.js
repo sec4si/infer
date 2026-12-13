@@ -3,6 +3,12 @@ import { t, html } from './util.js';
 // Every published article, newest first. Each lives at /research/<slug>/.
 export const ARTICLES = [
   {
+    slug: 'distill',
+    date: '2026-12-13',
+    title: ['Model distillation: what it is, how it works, and why it matters', '模型蒸馏：定义、原理与意义'],
+    summary: ['Quantization shrinks how numbers are stored; distillation trains a smaller model by learning from a larger teacher. Why soft probabilities and reasoning traces carry far more signal than ground-truth labels alone, why distillation cuts inference bills by an order of magnitude, and where its hard limits lie.', '量化压的是数字的存储位数，蒸馏则是用大模型当老师，重新教出一个小得多的学生模型。为什么软概率和思维链轨迹比标准答案本身含金量高得多，蒸馏怎样把推理账单砍掉一个数量级，以及它的硬边界在哪里。'],
+  },
+  {
     slug: 'kernels',
     date: '2026-12-11',
     title: ['An introduction to kernel optimization', '算子优化导论'],
