@@ -3,6 +3,12 @@ import { t, html } from './util.js';
 // Every published article, newest first. Each lives at /research/<slug>/.
 export const ARTICLES = [
   {
+    slug: 'landscape',
+    date: '2026-12-17',
+    title: ['The inference landscape: four camps, one bottleneck', 'Infer 众生相'],
+    summary: ['As of late 2026, open source, Google, Anthropic and OpenAI face the same physical walls—decode bandwidth, minute-long reasoning traces, KV sprawl and power limits—yet built four sharply different answers. A factual map of what each camp has shipped, where they are headed, and where primary disclosures end.', '截至 2026 年底，开源社区、Google、Anthropic 与 OpenAI 面对同一组物理墙，却走出了四条截然不同的推理工程路线。按一手公开资料绘制的全景图：各家眼下在做什么、方向是什么，以及哪些地方仍是严格未公开的黑盒。'],
+  },
+  {
     slug: 'distill',
     date: '2026-12-13',
     title: ['Model distillation: what it is, how it works, and why it matters', '模型蒸馏：定义、原理与意义'],
